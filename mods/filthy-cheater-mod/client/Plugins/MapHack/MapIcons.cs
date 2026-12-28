@@ -617,11 +617,12 @@ internal static class MapIcons
         entity is { } e && (e.Kind & WorldEntityKind.Opened) != 0
         && string.Equals(e.MetadataPath, VaalVesselMetadata, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Coalesces bursty UI-packet invalidations into a bounded full-tree scan cadence. A known large
-    /// overlay still rechecks its marker on every probe, and the slow fallback still covers missing events.</summary>
-    public static bool ShouldScanNativeUiTree(bool invalidated, bool largeOverlayActive, bool fallbackDue,
+    /// <summary>Coalesces bursty UI-packet invalidations into a bounded full-tree scan cadence. While a known
+    /// native popup is already being revalidated by the cheap marker probe, it must not make every render schedule
+    /// another full-tree walk; the slow fallback still covers missing events and shutdown of the popup.</summary>
+    public static bool ShouldScanNativeUiTree(bool invalidated, bool knownPopupActive, bool fallbackDue,
         long sinceLastScanMs, long minEventIntervalMs) =>
-        largeOverlayActive || fallbackDue || (invalidated && sinceLastScanMs >= minEventIntervalMs);
+        fallbackDue || (!knownPopupActive && invalidated && sinceLastScanMs >= minEventIntervalMs);
 
     public static bool TryClassify(string iconId, out MapIconKind kind, out string label)
     {

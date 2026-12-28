@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 
 namespace FilthyCheater.Client;
@@ -32,6 +34,11 @@ internal enum MapHackPerfStage
     IconEntityLookup,
     IconChestQuery,
     IconChestName,
+    // Native-UI probe sub-steps added for the Syndicate slowdown review. These are diagnostic only; the
+    // existing UiDetect / UiTreeScan samples and every earlier stage keep their names and meaning.
+    UiKnownPopupProbe,
+    UiTopLevelProbe,
+    UiPanelFlags,
     Count,
 }
 
@@ -266,6 +273,23 @@ internal static class MapHackPerf
 
     /// <summary>Time in the last frame not attributed to a top-level Span.</summary>
     public static double LastUnaccountedMs => Volatile.Read(ref _lastUnaccountedMs);
+
+    /// <summary>Read-only text snapshot of the top-level sections of the most recently completed render frame.
+    /// Used only when that frame is already slow, so normal rendering allocates nothing for diagnostics.</summary>
+    public static string FormatLastFrameSections()
+    {
+        var text = new StringBuilder(192);
+        lock (Gate)
+        {
+            for (int i = 0; i < SpanCount; i++)
+            {
+                if (i > 0) text.Append(' ');
+                text.Append(((MapHackPerfSpan)i).ToString()).Append('=')
+                    .Append(FrameSpanMs[i].ToString("0.###", CultureInfo.InvariantCulture));
+            }
+        }
+        return text.ToString();
+    }
 
     public static void AddLines(int count)
     {

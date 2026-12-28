@@ -383,6 +383,30 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private long _lastNativeUiProbeMs;
         private long _lastNativeUiTreeProbeMs;
         private long _nativeUiClearSinceMs;
+        // Keep the two discovery sources separate. A known popup is revalidated by its bounded marker probe every
+        // 200 ms; it must not make the 100 ms probe schedule a second full-tree walk on every tick. Generic large
+        // overlays found by the full walk / shallow top-level probe have their own latch.
+        private bool _nativeUiKnownPopupActive;
+        private bool _nativeUiGenericOverlayActive;
+        private bool _nativeUiGenericOverlayFromQuick;
+        private string _nativeUiKnownMarker = "none";
+
+        // Read-only state for the next watchdog supplement. Reset once per render callback on this thread.
+        private int _uiFrameProbes;
+        private bool _uiFrameScanTree;
+        private bool _uiFrameQuickRan;
+        private bool _uiFrameTopLevelRan;
+        private bool _uiFrameTopLevelHit;
+        private double _uiFrameTopLevelMs;
+        private bool _uiFrameFullWalkRan;
+        private bool _uiFrameFullWalkHit;
+        private int _uiFrameFullWalkVisited;
+        private double _uiFrameFullWalkMs;
+        private bool _uiFrameKnownProbeRan;
+        private bool _uiFrameKnownProbeHit;
+        private int _uiFrameKnownProbeVisited;
+        private double _uiFrameKnownProbeMs;
+        private int _uiFrameHeavyTask;
 
         // Mobs & packs (refreshed every 100 ms, never clustered per frame).
         private readonly Dictionary<uint, MapHackDraw.MobPoint> _mobScratch = new(256);
@@ -503,33 +527,58 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private void OnScreenChanged(ScreenChangedEventArgs _) => _nativeUiDirty = true;
         private void OnNativeUiPacket(ObservedPacketEventArgs _) => _nativeUiDirty = true;
 
+        private void ClearNativeLargeOverlayLatches()
+        {
+            _nativeUiKnownPopupActive = false;
+            _nativeUiGenericOverlayActive = false;
+            _nativeUiGenericOverlayFromQuick = false;
+            _nativeUiKnownMarker = "none";
+        }
+
         private bool IsNativeUiCoveringMap(bool scanTree)
         {
             var screens = _context.Game.Screens;
-            for (int i = 0; i < NativeUiPanels.Length; i++)
+            long panelsTs = Stopwatch.GetTimestamp();
+            try
             {
-                try
+                for (int i = 0; i < NativeUiPanels.Length; i++)
                 {
-                    if (screens.IsPanelOpen(NativeUiPanels[i]))
+                    try
                     {
-                        _nativeUiBlockingPanel = NativeUiPanels[i];
-                        _nativeUiLargeOverlay = false;
-                        _nativeUiAtlas = false;
-                        _nativeUiOverlayWidth = 0f;
-                        _nativeUiOverlayHeight = 0f;
-                        return true;
+                        if (screens.IsPanelOpen(NativeUiPanels[i]))
+                        {
+                            _nativeUiBlockingPanel = NativeUiPanels[i];
+                            _nativeUiLargeOverlay = false;
+                            ClearNativeLargeOverlayLatches();
+                            _nativeUiAtlas = false;
+                            _nativeUiOverlayWidth = 0f;
+                            _nativeUiOverlayHeight = 0f;
+                            return true;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore a transient UI teardown while changing areas or panels.
                     }
                 }
-                catch
-                {
-                    // Ignore a transient UI teardown while changing areas or panels.
-                }
+            }
+            finally
+            {
+                MapHackPerf.Record(MapHackPerfStage.UiPanelFlags, panelsTs);
             }
             if (scanTree)
             {
                 long uiTreeTs = Stopwatch.GetTimestamp();
-                bool largeOverlay = IsLargeNativeUiOverlayOpen(out float overlayWidth, out float overlayHeight);
+                bool largeOverlay = IsLargeNativeUiOverlayOpen(out float overlayWidth, out float overlayHeight,
+                    out int fullWalkVisited);
+                _uiFrameFullWalkRan = true;
+                _uiFrameFullWalkHit = largeOverlay;
+                _uiFrameFullWalkVisited = fullWalkVisited;
+                _uiFrameFullWalkMs = Stopwatch.GetElapsedTime(uiTreeTs).TotalMilliseconds;
                 MapHackPerf.Record(MapHackPerfStage.UiTreeScan, uiTreeTs);
+                // The full walk is authoritative for generic large overlays when it actually runs.
+                _nativeUiGenericOverlayActive = largeOverlay;
+                _nativeUiGenericOverlayFromQuick = false;
                 if (largeOverlay)
                 {
                     // The Incursion temple plan and other special league panels are plain native UI controls, not a
@@ -543,30 +592,53 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 }
             }
             long now = Environment.TickCount64;
-            // While _nativeUiLargeOverlay is true, scanTree is requested every probe. Recheck the bounded marker probe
-            // then too: otherwise the generic full-tree walk (whose size bounds exclude the Betrayal board) clears
-            // the flag between 200 ms quick ticks. Live status showed hidden=true but largeOverlay flapping true/false
-            // and width/height alternately 4814x3104 and 0. The board must keep one stable blocking snapshot until close.
-            if (scanTree || now - _lastNativeUiQuickProbeMs >= NativeUiQuickProbeIntervalMs)
+            // The quick probe is independent of the full walk. Do not run the 1024-control marker BFS on the same
+            // frame as a 4096-control full walk: skip this tick and let the next 100 ms render retry while keeping any
+            // already-known popup latched. This prevents both walks from stacking in one plugin callback.
+            bool quickDue = now - _lastNativeUiQuickProbeMs >= NativeUiQuickProbeIntervalMs;
+            if (quickDue && !scanTree)
             {
-                // Most Alva / Incursion dialogues and the temple plan are large native top-level panels with no
-                // GamePanel flag or ScreenChanged event. A shallow scan is cheap enough to poll often; the full
-                // 4096-control walk stays on the slow fallback so it cannot stall the main thread.
                 _lastNativeUiQuickProbeMs = now;
-                if (!scanTree && IsLargeNativeUiOverlayOpenTopLevel(out float quickWidth, out float quickHeight))
+                _uiFrameQuickRan = true;
+                long topTs = Stopwatch.GetTimestamp();
+                bool quickLarge = IsLargeNativeUiOverlayOpenTopLevel(out float quickWidth, out float quickHeight);
+                _uiFrameTopLevelRan = true;
+                _uiFrameTopLevelHit = quickLarge;
+                _uiFrameTopLevelMs = Stopwatch.GetElapsedTime(topTs).TotalMilliseconds;
+                MapHackPerf.Record(MapHackPerfStage.UiTopLevelProbe, topTs);
+                if (quickLarge)
                 {
                     _nativeUiBlockingPanel = GamePanel.None;
                     _nativeUiLargeOverlay = true;
+                    _nativeUiGenericOverlayActive = true;
+                    _nativeUiGenericOverlayFromQuick = true;
                     _nativeUiAtlas = false;
                     _nativeUiOverlayWidth = quickWidth;
                     _nativeUiOverlayHeight = quickHeight;
                     return true;
                 }
-                if (IsKnownNativePopupOpen(out float popupWidth, out float popupHeight))
+                if (_nativeUiGenericOverlayFromQuick)
+                {
+                    _nativeUiGenericOverlayActive = false;
+                    _nativeUiGenericOverlayFromQuick = false;
+                }
+
+                long popupTs = Stopwatch.GetTimestamp();
+                bool knownPopup = IsKnownNativePopupOpen(out float popupWidth, out float popupHeight,
+                    out int knownVisited, out string knownMarker);
+                _uiFrameKnownProbeRan = true;
+                _uiFrameKnownProbeHit = knownPopup;
+                _uiFrameKnownProbeVisited = knownVisited;
+                _uiFrameKnownProbeMs = Stopwatch.GetElapsedTime(popupTs).TotalMilliseconds;
+                MapHackPerf.Record(MapHackPerfStage.UiKnownPopupProbe, popupTs);
+                _nativeUiKnownPopupActive = knownPopup;
+                _nativeUiKnownMarker = knownPopup ? knownMarker : "none";
+                if (knownPopup)
                 {
                     // A client-created dialog without a GamePanel flag and possibly outside the big-window size
                     // range (for example 升华试炼 or the Betrayal investigation board). It can be nested below
-                    // HUD's direct children. Keep its blocking geometry stable on every scanTree probe.
+                    // HUD's direct children. The marker is cheap enough for the 200 ms cadence, and its latched
+                    // state is not cleared by 100 ms ticks that did not run the marker probe.
                     _nativeUiBlockingPanel = GamePanel.None;
                     _nativeUiLargeOverlay = true;
                     _nativeUiAtlas = false;
@@ -574,6 +646,14 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     _nativeUiOverlayHeight = popupHeight;
                     return true;
                 }
+            }
+            _nativeUiLargeOverlay = _nativeUiKnownPopupActive || _nativeUiGenericOverlayActive;
+            if (_nativeUiLargeOverlay)
+            {
+                // Keep the previously measured blocking geometry/state until the appropriate probe revalidates it.
+                _nativeUiBlockingPanel = GamePanel.None;
+                _nativeUiAtlas = false;
+                return true;
             }
             if (now - _lastAtlasProbeMs >= AtlasProbeIntervalMs)
             {
@@ -631,10 +711,12 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         /// when a marker is visible, so it is cheap enough for the 200 ms quick-probe cadence. Hidden subtrees are
         /// skipped and the normal-state baseline has no matching control.
         /// </summary>
-        private bool IsKnownNativePopupOpen(out float width, out float height)
+        private bool IsKnownNativePopupOpen(out float width, out float height, out int visitedControls, out string marker)
         {
             width = 0f;
             height = 0f;
+            visitedControls = 0;
+            marker = "none";
             try
             {
                 IUiControl? root = _context.Game.Ui.GetRootControl();
@@ -651,11 +733,15 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                         visited++;
                         string id = control.Id ?? string.Empty;
                         string text = control.Text ?? string.Empty;
-                        if (MapIcons.IsKnownNativeBlockingMarker(id, text))
+                        bool idHit = MapIcons.IsKnownNativeBlockingMarker(id, null);
+                        bool markerHit = idHit || MapIcons.IsKnownNativeBlockingMarker(string.Empty, text);
+                        if (markerHit)
                         {
+                            visitedControls = visited;
+                            marker = idHit ? id : "trial-title";
                             width = control.Rect.Width;
                             height = control.Rect.Height;
-                            if (id.Length > 0)
+                            if (idHit)
                             {
                                 // BetrayalTraitorInfo is a card inside the actual board container; report that container.
                                 try
@@ -704,6 +790,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                         // Ignore transient UI controls while a window is built or torn down.
                     }
                 }
+                visitedControls = visited;
             }
             catch
             {
@@ -741,10 +828,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         /// layers) that covers a large part of the game. The Incursion temple plan is such a control (about
         /// 1975x1220 in UI units) and has no GamePanel flag; the probe is cheap because hidden subtrees are skipped.
         /// </summary>
-        private bool IsLargeNativeUiOverlayOpen(out float width, out float height)
+        private bool IsLargeNativeUiOverlayOpen(out float width, out float height, out int visitedControls)
         {
             width = 0f;
             height = 0f;
+            visitedControls = 0;
             IUiControl? root;
             try { root = _context.Game.Ui.GetRootControl(); }
             catch { return false; }
@@ -768,6 +856,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     {
                         width = rect.Width;
                         height = rect.Height;
+                        visitedControls = visited;
                         return true;
                     }
                     IReadOnlyList<IUiControl> children = control.GetChildren();
@@ -778,6 +867,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     // Ignore transient controls while panels are built or torn down.
                 }
             }
+            visitedControls = visited;
             return false;
         }
 
@@ -797,6 +887,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
 
             if (_nativeUiDirty || now - _lastNativeUiProbeMs >= NativeUiProbeIntervalMs)
             {
+                _uiFrameProbes++;
                 bool uiSetChanged = _nativeUiDirty;
                 _nativeUiDirty = false;
                 _lastNativeUiProbeMs = now;
@@ -805,10 +896,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 // IsPanelOpen and does not trigger the walk. Bursty events are retained as one pending invalidation
                 // and coalesced into the next allowed full scan instead of walking once per event/frame.
                 bool treeFallbackDue = now - _lastNativeUiTreeProbeMs >= NativeUiTreeFallbackIntervalMs;
-                bool scanTree = MapIcons.ShouldScanNativeUiTree(uiSetChanged, _nativeUiLargeOverlay, treeFallbackDue,
+                bool scanTree = MapIcons.ShouldScanNativeUiTree(uiSetChanged, _nativeUiKnownPopupActive, treeFallbackDue,
                     now - _lastNativeUiTreeProbeMs, NativeUiTreeEventMinIntervalMs);
                 if (uiSetChanged && !scanTree) _nativeUiDirty = true;
                 if (scanTree) _lastNativeUiTreeProbeMs = now;
+                _uiFrameScanTree = scanTree;
                 if (IsNativeUiCoveringMap(scanTree))
                 {
                     _nativeUiClearSinceMs = 0;
@@ -840,6 +932,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _nativeUiClearSinceMs = 0;
             _nativeUiDirty = true;
             _nativeUiLargeOverlay = false;
+            ClearNativeLargeOverlayLatches();
             _nativeUiAtlas = false;
             _lastAtlasProbeMs = 0;
             _lastNativeUiQuickProbeMs = 0;
@@ -1130,6 +1223,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         {
             if (_disposed) return;
             MapHackPerf.BeginFrame();
+            ResetUiFrameDiagnostics();
             long perfRenderStart = Stopwatch.GetTimestamp();
             long perfMark = perfRenderStart;
             try
@@ -1395,7 +1489,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 if (due < bestDue) { picked = 5; bestDue = due; }
             }
 
-            if (picked != 0) MapHackPerf.MarkHeavyTask();
+            if (picked != 0)
+            {
+                MapHackPerf.MarkHeavyTask();
+                _uiFrameHeavyTask = picked;
+            }
             if (picked == 1)
             {
                 long terrainTs = Stopwatch.GetTimestamp();
@@ -1555,6 +1653,58 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             finally
             {
                 MapHackPerf.EndRender(perfRenderStart);
+                MaybeLogSlowFrameDiagnostic();
+            }
+        }
+
+        private void ResetUiFrameDiagnostics()
+        {
+            _uiFrameProbes = 0;
+            _uiFrameScanTree = false;
+            _uiFrameQuickRan = false;
+            _uiFrameTopLevelRan = false;
+            _uiFrameTopLevelHit = false;
+            _uiFrameTopLevelMs = 0;
+            _uiFrameFullWalkRan = false;
+            _uiFrameFullWalkHit = false;
+            _uiFrameFullWalkVisited = 0;
+            _uiFrameFullWalkMs = 0;
+            _uiFrameKnownProbeRan = false;
+            _uiFrameKnownProbeHit = false;
+            _uiFrameKnownProbeVisited = 0;
+            _uiFrameKnownProbeMs = 0;
+            _uiFrameHeavyTask = 0;
+        }
+
+        /// <summary>Extra INFO-only breakdown for a render callback that the existing generic watchdog will report
+        /// as over budget. It never replaces the warning, only explains which already-timed section dominated.
+        /// String formatting happens only on an already-slow frame; normal renders stay allocation-free here.</summary>
+        private void MaybeLogSlowFrameDiagnostic()
+        {
+            try
+            {
+                CoreSettings core = _owner.GameController.Core;
+                if (!core.CollectDebugInformation.Value) return;
+                double total = MapHackPerf.LastRenderMs;
+                if (total <= core.CriticalTimeForPlugin.Value) return;
+                double unaccounted = MapHackPerf.LastUnaccountedMs;
+                string heavy = _uiFrameHeavyTask switch
+                {
+                    1 => "TerrainParse",
+                    2 => "Mobs",
+                    3 => "Targets",
+                    4 => "Loot",
+                    5 => "PathDispatch",
+                    6 => "Icons",
+                    _ => "none",
+                };
+                string message = FormattableString.Invariant(
+                    $"地图透视 [R] 慢帧分段：total={total:0.###}ms unaccounted={unaccounted:0.###}ms heavy={heavy} | {MapHackPerf.FormatLastFrameSections()} | uiFrame probes={_uiFrameProbes} scanTree={_uiFrameScanTree} quick={_uiFrameQuickRan} topLevel={_uiFrameTopLevelRan}:{_uiFrameTopLevelHit}/{_uiFrameTopLevelMs:0.###}ms fullWalk={_uiFrameFullWalkRan}:{_uiFrameFullWalkHit}/{_uiFrameFullWalkVisited}ctl/{_uiFrameFullWalkMs:0.###}ms knownProbe={_uiFrameKnownProbeRan}:{_uiFrameKnownProbeHit}/{_uiFrameKnownProbeVisited}ctl/{_uiFrameKnownProbeMs:0.###}ms | ui knownLatch={_nativeUiKnownPopupActive} genericLatch={_nativeUiGenericOverlayActive} large={_nativeUiLargeOverlay} hidden={_nativeUiHidden} marker={_nativeUiKnownMarker}");
+                DebugWindow.Logger?.Info(message);
+            }
+            catch
+            {
+                // Diagnostics must never affect rendering or replace the plugin wrapper's own watchdog.
             }
         }
 
@@ -3086,8 +3236,19 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 w.WriteBoolean("hiddenByNativeUi", _nativeUiHidden);
                 w.WriteString("nativeUiPanel", _nativeUiBlockingPanel.ToString());
                 w.WriteBoolean("nativeUiLargeOverlay", _nativeUiLargeOverlay);
+                w.WriteBoolean("nativeUiKnownPopup", _nativeUiKnownPopupActive);
+                w.WriteBoolean("nativeUiGenericOverlay", _nativeUiGenericOverlayActive);
+                w.WriteString("nativeUiKnownMarker", _nativeUiKnownMarker);
                 w.WriteNumber("nativeUiOverlayWidth", Math.Round(_nativeUiOverlayWidth, 1));
                 w.WriteNumber("nativeUiOverlayHeight", Math.Round(_nativeUiOverlayHeight, 1));
+                w.WriteNumber("uiFrameProbes", _uiFrameProbes);
+                w.WriteBoolean("uiFrameScanTree", _uiFrameScanTree);
+                w.WriteBoolean("uiFrameQuickProbe", _uiFrameQuickRan);
+                w.WriteBoolean("uiFrameTopLevelHit", _uiFrameTopLevelHit);
+                w.WriteBoolean("uiFrameFullWalk", _uiFrameFullWalkRan);
+                w.WriteNumber("uiFrameFullWalkVisited", _uiFrameFullWalkVisited);
+                w.WriteNumber("uiFrameKnownPopupVisited", _uiFrameKnownProbeVisited);
+                w.WriteBoolean("uiFrameKnownPopupHit", _uiFrameKnownProbeHit);
                 w.WriteBoolean("hideOnNativeUi", s.HideOnNativeUi);
                 w.WriteNumber("mapOpacity", Math.Round(s.MapOpacity, 1));
                 w.WriteBoolean("serverSubscribed", _serverSubscribed);

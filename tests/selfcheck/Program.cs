@@ -402,12 +402,14 @@ Check(!trialMemory.NoteTrialReturnPortal(false) && !trialMemory.IsRetired(parent
 trialMemory.OnAreaEntered("MapWorldsMineralPools", parentKey);
 Check(!trialMemory.InTrialArea && trialMemory.CurrentOriginEntityId == 0 && trialMemory.IsRetired(parentKey, 900),
     "returning to the parent preserves the retired origin while clearing pending-origin state");
-Check(!MapIcons.ShouldScanNativeUiTree(invalidated: true, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 100, minEventIntervalMs: 500)
-    && MapIcons.ShouldScanNativeUiTree(invalidated: true, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 500, minEventIntervalMs: 500)
-    && MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: true, fallbackDue: false, sinceLastScanMs: 0, minEventIntervalMs: 500)
-    && MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: false, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
-    && !MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500),
-    "bursty UI invalidations coalesce to the bounded full-tree cadence; known overlays and fallback still scan");
+Check(!MapIcons.ShouldScanNativeUiTree(invalidated: true, knownPopupActive: false, fallbackDue: false, sinceLastScanMs: 100, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: true, knownPopupActive: false, fallbackDue: false, sinceLastScanMs: 500, minEventIntervalMs: 500)
+    && !MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: true, fallbackDue: false, sinceLastScanMs: 0, minEventIntervalMs: 500)
+    && !MapIcons.ShouldScanNativeUiTree(invalidated: true, knownPopupActive: true, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: true, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: false, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
+    && !MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: false, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500),
+    "bursty invalidations coalesce to the bounded full-tree cadence; active known popup never forces a full walk, events/fallback stay bounded");
 if (args is ["maphack-icons"]) { Console.WriteLine("all ok"); return; }
 
 var map = new MapHackSettings();
