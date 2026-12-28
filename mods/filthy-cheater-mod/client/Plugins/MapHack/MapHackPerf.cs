@@ -39,6 +39,10 @@ internal enum MapHackPerfStage
     UiKnownPopupProbe,
     UiTopLevelProbe,
     UiPanelFlags,
+    // Per-query DoorHints sub-steps. The parent DoorHints sample still covers one complete refresh (both queries),
+    // while these two make the native Targetable and Opened passes individually visible in the slow-frame INFO.
+    DoorHintsTargetable,
+    DoorHintsOpened,
     Count,
 }
 

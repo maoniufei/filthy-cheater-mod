@@ -197,6 +197,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // target" retry used to shorten this, but it fired again and again in maps with disconnected regions and
         // paid the full door query every few seconds for no new hints; the plain 30 s cadence is the right one.)
         private const long DoorHintEmptyRefreshIntervalMs = 30000;
+        // Door hints need two native queries (Targetable and Opened are separate RequiredKind flags). Each query
+        // gets its own render callback so a dense map cannot stack both into one watchdog frame. Slow refreshes back
+        // off up to the existing empty-list cap; the next forced rebuild can reuse a result just completed for it.
+        private const long MaxDoorHintRefreshIntervalMs = 30000;
+        private const long DoorHintRecentCompletionMs = 500;
         // Paths are recomputed when the player moved, the targets changed, or as a slow fallback; never while standing still.
         private const long PathRefreshIntervalMs = 3000;
         private const long PathMinIntervalMs = 250;
@@ -319,6 +324,14 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private MapHackPath.ContourSegment[] _contours = [];
         private MapHackPath.DoorHint[] _doorHints = [];
         private long _nextDoorHintRefreshMs;
+        private long _lastDoorHintCompletedMs;
+        private long _doorHintRefreshIntervalMs = DoorHintRefreshIntervalMs;
+        private long _doorHintBackoffUntilMs;
+        private bool _doorHintRefreshInProgress;
+        private bool _doorHintRebuildGridOnChange;
+        private double _doorHintRefreshWorkMs;
+        private readonly List<MapHackPath.DoorHint> _doorHintScratchFound = new(32);
+        private readonly HashSet<uint> _doorHintScratchSeen = [];
         private IReadOnlyList<MinimapIconInfo>? _minimapIconsCache;
         private long _minimapIconsCacheAtMs;
         private long _nextTerrainRetryMs;
@@ -1020,6 +1033,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _contours = [];
             _doorHints = [];
             _nextDoorHintRefreshMs = 0;
+            _lastDoorHintCompletedMs = 0;
+            _doorHintRefreshInProgress = false;
+            _doorHintRefreshWorkMs = 0;
+            _doorHintScratchFound.Clear();
+            _doorHintScratchSeen.Clear();
             _terrainResetDueMs = 0;
             _minimapIconsCache = null;
             _minimapIconsCacheAtMs = 0;
@@ -1526,10 +1544,15 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             {
                 _lastTargetRefreshMs = now;
                 long targetTs = Stopwatch.GetTimestamp();
-                RefreshTargets(s.TraceTargetMask, playerGx, playerGy, playerWz);
+                bool targetsCompleted = RefreshTargets(s.TraceTargetMask, playerGx, playerGy, playerWz);
                 MapHackPerf.Record(MapHackPerfStage.Targets, targetTs);
-                AdaptRefreshInterval(ref _targetRefreshIntervalMs, TargetRefreshIntervalMs, MaxTargetRefreshIntervalMs,
-                    Stopwatch.GetElapsedTime(targetTs).TotalMilliseconds, ref _targetBackoffUntilMs, now, moving);
+                if (targetsCompleted)
+                {
+                    // A staged DoorHints frame did not run the target body: do not mistake one native door query for
+                    // a slow target refresh or let it escalate the target cadence. The task stays overdue for retry.
+                    AdaptRefreshInterval(ref _targetRefreshIntervalMs, TargetRefreshIntervalMs, MaxTargetRefreshIntervalMs,
+                        Stopwatch.GetElapsedTime(targetTs).TotalMilliseconds, ref _targetBackoffUntilMs, now, moving);
+                }
             }
             else if (picked == 4)
             {
@@ -1730,10 +1753,20 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _targetRefreshIntervalMs = TargetRefreshIntervalMs;
             _lootRefreshIntervalMs = LootRefreshIntervalMs;
             _iconRefreshIntervalMs = IconRefreshIntervalMs;
+            _doorHintRefreshIntervalMs = DoorHintRefreshIntervalMs;
             _mobBackoffUntilMs = 0;
             _targetBackoffUntilMs = 0;
             _lootBackoffUntilMs = 0;
             _iconBackoffUntilMs = 0;
+            _doorHintBackoffUntilMs = 0;
+            // A master-switch toggle can happen between the two staged queries. Never resume a partial hint scan
+            // after the feature was disabled/re-enabled; the next terrain build will request a fresh one.
+            _doorHintRefreshInProgress = false;
+            _lastDoorHintCompletedMs = 0;
+            _nextDoorHintRefreshMs = 0;
+            _doorHintRefreshWorkMs = 0;
+            _doorHintScratchFound.Clear();
+            _doorHintScratchSeen.Clear();
         }
 
         // A native query that runs long enough to miss frames is retried less often.  The longer interval is
@@ -1747,11 +1780,12 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             double elapsedMs,
             ref long holdUntilMs,
             long now,
-            bool moving)
+            bool moving,
+            double backoffFactor = SlowRefreshBackoffFactor)
         {
             if (elapsedMs >= SlowRefreshThresholdMs)
             {
-                long neededMs = (long)Math.Ceiling(elapsedMs * SlowRefreshBackoffFactor);
+                long neededMs = (long)Math.Ceiling(elapsedMs * backoffFactor);
                 long raisedMs = Math.Max(intervalMs, Math.Clamp(neededMs, baseIntervalMs, maxIntervalMs));
                 if (raisedMs > intervalMs)
                 {
@@ -1868,7 +1902,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         {
             // Door state is part of the temporary-connectivity model. Refresh before the first build of an area so its
             // grid can link rooms whose doors are currently closed.
-            RefreshDoorHints(force: true, rebuildGridOnChange: false);
+            // DoorHints is staged across render callbacks. Do not fetch geometry/build without the fresh hint set;
+            // TerrainParse remains due and is selected again on the next frame.
+            if (!RefreshDoorHints(force: true, rebuildGridOnChange: false)) return;
             MapHackPath.DoorHint[] doorHints = _doorHints;
             TerrainGridSnapshot? snap = _context.Game.Terrain.GetTerrainGrid(includeMinimapIcons: false, includeProjectileLayer: false);
             if (snap is null || snap.Info.Width < 4 || snap.Info.Height < 4 || snap.Layer0WalkabilityBytes.Length == 0)
@@ -2160,24 +2196,51 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             return icons;
         }
 
-        private void RefreshDoorHints(bool force, bool rebuildGridOnChange)
+        /// <summary>
+        /// Refreshes closed/open door hints in bounded stages. Returns true only when the caller may proceed with a
+        /// usable (possibly previously kept) hint set. Starting a refresh runs only the Targetable query; the next
+        /// render callback runs only the Opened query and finalizes. Even the finalizing frame returns false so the
+        /// caller's Targets/terrain work moves to the following frame instead of stacking with the query. RequiredKind
+        /// is an AND mask in the SDK, so these two native passes cannot be merged into one wider OR query.
+        /// </summary>
+        private bool RefreshDoorHints(bool force, bool rebuildGridOnChange)
         {
             long now = Environment.TickCount64;
-            if (!force && now < _nextDoorHintRefreshMs) return;
-            // Provisional retry in case the queries fail before a result is classified.
-            _nextDoorHintRefreshMs = now + DoorHintRefreshIntervalMs;
-            long doorTs = Stopwatch.GetTimestamp();
-
-            var found = new List<MapHackPath.DoorHint>(32);
-            var seen = new HashSet<uint>();
-            bool closedQueryOk = CollectDoorEntities(WorldEntityKind.Targetable, found, seen);
-            bool openQueryOk = CollectDoorEntities(WorldEntityKind.Opened, found, seen);
-            if (!closedQueryOk || !openQueryOk)
+            if (_doorHintRefreshInProgress)
             {
-                MapHackPerf.Record(MapHackPerfStage.DoorHints, doorTs);
-                return;
+                _doorHintRebuildGridOnChange |= rebuildGridOnChange;
             }
-            found.Sort(static (a, b) =>
+            else
+            {
+                if (!force && now < _nextDoorHintRefreshMs) return true;
+                // A terrain/retry caller can arrive on the very next frame after we finalized for its rebuild.
+                if (force && now - _lastDoorHintCompletedMs < DoorHintRecentCompletionMs) return true;
+                _doorHintRefreshInProgress = true;
+                _doorHintRebuildGridOnChange = rebuildGridOnChange;
+                _doorHintRefreshWorkMs = 0;
+                _doorHintScratchFound.Clear();
+                _doorHintScratchSeen.Clear();
+
+                long targetableTs = Stopwatch.GetTimestamp();
+                bool targetableOk = CollectDoorEntities(WorldEntityKind.Targetable,
+                    _doorHintScratchFound, _doorHintScratchSeen);
+                double targetableMs = Stopwatch.GetElapsedTime(targetableTs).TotalMilliseconds;
+                _doorHintRefreshWorkMs += targetableMs;
+                MapHackPerf.RecordMs(MapHackPerfStage.DoorHintsTargetable, targetableMs);
+                if (!targetableOk) return AbandonDoorHintRefresh(now);
+                return false;
+            }
+
+            long openedTs = Stopwatch.GetTimestamp();
+            bool openedOk = CollectDoorEntities(WorldEntityKind.Opened,
+                _doorHintScratchFound, _doorHintScratchSeen);
+            double openedMs = Stopwatch.GetElapsedTime(openedTs).TotalMilliseconds;
+            _doorHintRefreshWorkMs += openedMs;
+            MapHackPerf.RecordMs(MapHackPerfStage.DoorHintsOpened, openedMs);
+            if (!openedOk) return AbandonDoorHintRefresh(now);
+
+            _doorHintRefreshInProgress = false;
+            _doorHintScratchFound.Sort(static (a, b) =>
             {
                 int cmp = a.Gx.CompareTo(b.Gx);
                 if (cmp != 0) return cmp;
@@ -2185,33 +2248,49 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 return cmp != 0 ? cmp : a.Open.CompareTo(b.Open);
             });
 
-            _nextDoorHintRefreshMs = now + (found.Count == 0 ? DoorHintEmptyRefreshIntervalMs : DoorHintRefreshIntervalMs);
+            AdaptRefreshInterval(ref _doorHintRefreshIntervalMs, DoorHintRefreshIntervalMs,
+                MaxDoorHintRefreshIntervalMs, _doorHintRefreshWorkMs, ref _doorHintBackoffUntilMs, now,
+                moving: false, backoffFactor: SlowRefreshBackoffFactor * 2.0);
+            _nextDoorHintRefreshMs = now + (_doorHintScratchFound.Count == 0
+                ? DoorHintEmptyRefreshIntervalMs : _doorHintRefreshIntervalMs);
+            _lastDoorHintCompletedMs = now;
 
             MapHackPath.DoorHint[] previous = _doorHints;
-            bool same = previous.Length == found.Count;
-            for (int i = 0; same && i < found.Count; i++)
+            bool same = previous.Length == _doorHintScratchFound.Count;
+            for (int i = 0; same && i < _doorHintScratchFound.Count; i++)
             {
-                same = previous[i].Gx == found[i].Gx
-                    && previous[i].Gy == found[i].Gy
-                    && previous[i].Open == found[i].Open;
+                same = previous[i].Gx == _doorHintScratchFound[i].Gx
+                    && previous[i].Gy == _doorHintScratchFound[i].Gy
+                    && previous[i].Open == _doorHintScratchFound[i].Open;
             }
-            if (same)
+            if (!same)
             {
-                MapHackPerf.Record(MapHackPerfStage.DoorHints, doorTs);
-                return;
+                _doorHints = [.. _doorHintScratchFound];
+                MapHackPerf.CountDoorHintChange();
+                if (_doorHintRebuildGridOnChange
+                    && (_walkGrid is not null || _heightFillContours is not null
+                        || _terrainBuildResult is not null || Volatile.Read(ref _terrainJobRunning) != 0))
+                {
+                    // Debounce a burst of door changes into one rebuild instead of rebuilding the whole grid for
+                    // every toggle while walking past doors.
+                    _terrainResetDueMs = Environment.TickCount64 + DoorChangeDebounceMs;
+                }
             }
+            MapHackPerf.RecordMs(MapHackPerfStage.DoorHints, _doorHintRefreshWorkMs);
+            return false;
+        }
 
-            _doorHints = [.. found];
-            MapHackPerf.CountDoorHintChange();
-            if (rebuildGridOnChange
-                && (_walkGrid is not null || _heightFillContours is not null
-                    || _terrainBuildResult is not null || Volatile.Read(ref _terrainJobRunning) != 0))
-            {
-                // Debounce a burst of door changes into one rebuild instead of rebuilding the whole grid for
-                // every toggle while walking past doors.
-                _terrainResetDueMs = Environment.TickCount64 + DoorChangeDebounceMs;
-            }
-            MapHackPerf.Record(MapHackPerfStage.DoorHints, doorTs);
+        private bool AbandonDoorHintRefresh(long now)
+        {
+            // Keep the previous hints. Finalize telemetry/backoff and let the caller proceed on the next frame.
+            _doorHintRefreshInProgress = false;
+            AdaptRefreshInterval(ref _doorHintRefreshIntervalMs, DoorHintRefreshIntervalMs,
+                MaxDoorHintRefreshIntervalMs, _doorHintRefreshWorkMs, ref _doorHintBackoffUntilMs, now,
+                moving: false, backoffFactor: SlowRefreshBackoffFactor * 2.0);
+            _nextDoorHintRefreshMs = now + _doorHintRefreshIntervalMs;
+            _lastDoorHintCompletedMs = now;
+            MapHackPerf.RecordMs(MapHackPerfStage.DoorHints, _doorHintRefreshWorkMs);
+            return false;
         }
 
         private bool CollectDoorEntities(
@@ -2274,11 +2353,15 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _nextTerrainRetryMs = 0;
         }
 
-        private void RefreshTargets(byte targetMask, float playerGx, float playerGy, float playerWz)
+        private bool RefreshTargets(byte targetMask, float playerGx, float playerGy, float playerWz)
         {
             // A closed door is a temporary boundary, not an absent target. Refresh its hint before ranking targets so
             // the pathfinder can guide to a door and the grid rebuilds when a door opens or closes.
-            RefreshDoorHints(force: false, rebuildGridOnChange: true);
+            if (!RefreshDoorHints(force: false, rebuildGridOnChange: true))
+            {
+                _lastTargetRefreshMs = 0;
+                return false;
+            }
             var found = new List<MapTarget>(24);
 
             // 1. Minimap icons (covers waypoints, checkpoints, exits, objectives, bosses across the area).
@@ -2419,7 +2502,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     _pathDirty = true;
                     CancelInFlightPathJob();
                 }
-                return;
+                return true;
             }
 
             // Prioritize key navigation targets (Waypoint, Boss, Exit, Checkpoint, then nearest Objectives). Within one
@@ -2475,6 +2558,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 // the fresh plan's trace lines when it happens to finish later.
                 CancelInFlightPathJob();
             }
+            return true;
         }
 
         private void RefreshIcons(bool includeHidden, uint mask, float playerWz)
