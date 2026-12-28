@@ -413,6 +413,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // opened), "show hidden icons" must not resurrect it as a stale label.
         private readonly IconRevealMemory _revealedIconMemory = new();
         private readonly TrialPortalMemory _trialPortalMemory = new();
+        private readonly SyndicateLabMemory _syndicateLabMemory = new();
+        private readonly VaalSideAreaMemory _vaalSideAreaMemory = new();
         private string _areaInstanceKey = string.Empty;
         private HashSet<uint> _revealedIconIds = [];
         private long _lastIconRefreshMs;
@@ -881,6 +883,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         {
             _areaInstanceKey = args.AreaId + "|" + args.Seed;
             _trialPortalMemory.OnAreaEntered(args.AreaId, _areaInstanceKey);
+            _syndicateLabMemory.OnAreaEntered();
+            _vaalSideAreaMemory.OnAreaEntered(args.AreaId, _areaInstanceKey);
             InvalidateAreaState(keepAreaId: args.AreaId);
             _revealedIconIds = _revealedIconMemory.ForArea(args.AreaId + "|" + args.Seed);
             SyncServerSubscription(force: true);
@@ -1233,6 +1237,58 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     }
                 }
                 if (visibilityChanged) _lastIconRefreshMs = 0;
+                if (_syndicateLabMemory.HasPending)
+                {
+                    try
+                    {
+                        // The laboratory map gate itself stays targetable and visible. Its completed mission instead
+                        // creates a high-id plain AreaTransition return portal. Query only while a lab candidate is
+                        // pending, once per existing lifecycle heartbeat, and only inspect that bounded prefix.
+                        IReadOnlyList<WorldEntitySnapshot> labWorld = _context.Game.World.GetEntities(
+                            new WorldEntityQuery(WorldEntityKind.None, WorldEntityKind.None,
+                                "Metadata/MiscellaneousObjects/AreaTransition", null, null, false, 64));
+                        bool labReturnPortal = false;
+                        for (int i = 0; i < labWorld.Count; i++)
+                        {
+                            if (!MapIcons.IsSyndicateLabReturnPortal(labWorld[i])) continue;
+                            labReturnPortal = true;
+                            break;
+                        }
+                        if (_syndicateLabMemory.ObserveCompletion(labReturnPortal))
+                        {
+                            _lastIconRefreshMs = 0;
+                            _lastTargetRefreshMs = 0;
+                        }
+                    }
+                    catch
+                    {
+                        // A transient world teardown must not retire the lab or disturb other labels.
+                    }
+                }
+                if (_vaalSideAreaMemory.NeedsCompletionProbe)
+                {
+                    try
+                    {
+                        // The Vaal Vessel exists sealed from entry. Only the native Opened state after the corrupted
+                        // area is completed resolves the remembered parent entrance. Query a tiny metadata prefix and
+                        // only while actually inside that Vaal side area.
+                        IReadOnlyList<WorldEntitySnapshot> vessels = _context.Game.World.GetEntities(
+                            new WorldEntityQuery(WorldEntityKind.None, WorldEntityKind.None,
+                                MapIcons.VaalVesselMetadata, null, null, false, 16));
+                        bool vesselOpened = false;
+                        for (int i = 0; i < vessels.Count; i++)
+                            if (MapIcons.IsOpenedVaalVessel(vessels[i])) { vesselOpened = true; break; }
+                        if (_vaalSideAreaMemory.ObserveCompletion(vesselOpened))
+                        {
+                            _lastIconRefreshMs = 0;
+                            _lastTargetRefreshMs = 0;
+                        }
+                    }
+                    catch
+                    {
+                        // Transient teardown must not retire the corrupted-area entrance.
+                    }
+                }
                 // Native visible icons do not hide reliably when a monster dies. The adaptive icon refresh may be
                 // backed off for seconds; probe the bounded drawn-icon snapshot once per heartbeat and pull the next
                 // refresh forward as soon as a monster is dead, so its stale label cannot linger.
@@ -2083,6 +2139,16 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                             _trialPortalMemory.NoteMapTrialPortal(_areaInstanceKey, icon.EntityId,
                                 _trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId));
                     }
+                    if (iconKind == MapIconKind.SyndicateLab)
+                    {
+                        if (_syndicateLabMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                        if (!icon.IsHidden) _syndicateLabMemory.NoteMapPortal(_areaInstanceKey, icon.EntityId);
+                    }
+                    if (iconKind == MapIconKind.Exit && MapIcons.IsVaalSideAreaEntrance(icon.IconId))
+                    {
+                        if (_vaalSideAreaMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                        if (!icon.IsHidden) _vaalSideAreaMemory.NoteMapEntrance(_areaInstanceKey, icon.EntityId);
+                    }
                 }
                 // LocalExile creates the portal as a plain AreaTransition with a generic icon. Its native display
                 // name is still 古灵庄园/Sacred Grove. The shared resolver promotes a named Exit only while Harvest
@@ -2258,6 +2324,16 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     if (!icon.IsHidden)
                         _trialPortalMemory.NoteMapTrialPortal(_areaInstanceKey, icon.EntityId,
                             _trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId));
+                }
+                if (rawKind == MapIconKind.SyndicateLab)
+                {
+                    if (_syndicateLabMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                    if (!icon.IsHidden) _syndicateLabMemory.NoteMapPortal(_areaInstanceKey, icon.EntityId);
+                }
+                if (rawKind == MapIconKind.Exit && MapIcons.IsVaalSideAreaEntrance(icon.IconId))
+                {
+                    if (_vaalSideAreaMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                    if (!icon.IsHidden) _vaalSideAreaMemory.NoteMapEntrance(_areaInstanceKey, icon.EntityId);
                 }
                 label = MapIcons.LabelForIcon(icon.IconId, rawKind, label, nativeName);
                 // Same pure Harvest-anchor resolver as the target layer: active forward anchors are Harvest;

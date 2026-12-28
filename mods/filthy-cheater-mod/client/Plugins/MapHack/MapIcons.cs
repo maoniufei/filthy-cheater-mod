@@ -63,6 +63,95 @@ internal sealed class TrialPortalMemory
 }
 
 /// <summary>
+/// Tracks a live Syndicate Laboratory on the current map. The map-side Entrance stays a normal targetable teleport
+/// after Research is won; LocalExile only creates its client-world return portal (high object id, plain AreaTransition)
+/// when the mission choices complete. Remember that association per area instance/entity and retire only this gate.
+/// </summary>
+internal sealed class SyndicateLabMemory
+{
+    const int MaxRetired = 64;
+    readonly HashSet<string> _retired = new(StringComparer.Ordinal);
+    readonly Queue<string> _order = new();
+    string _areaKey = string.Empty;
+    uint _entityId;
+    public bool HasPending => _entityId != 0 && _areaKey.Length != 0;
+
+    public void OnAreaEntered()
+    {
+        _areaKey = string.Empty;
+        _entityId = 0;
+    }
+
+    public void NoteMapPortal(string areaKey, uint entityId)
+    {
+        if (entityId == 0 || string.IsNullOrEmpty(areaKey)) return;
+        _areaKey = areaKey;
+        _entityId = entityId;
+    }
+
+    public bool IsRetired(string areaKey, uint entityId) =>
+        entityId != 0 && _retired.Contains(areaKey + "|" + entityId);
+
+    public bool ObserveCompletion(bool returnPortalPresent)
+    {
+        if (!returnPortalPresent || !HasPending) return false;
+        string key = _areaKey + "|" + _entityId;
+        _areaKey = string.Empty;
+        _entityId = 0;
+        if (!_retired.Add(key)) return false;
+        _order.Enqueue(key);
+        while (_retired.Count > MaxRetired && _order.Count > 0) _retired.Remove(_order.Dequeue());
+        return true;
+    }
+}
+
+/// <summary>
+/// Remembers a map-side corrupted/Vaal entrance and the side area it led to. Completion is observed inside that
+/// area from the native Vaal Vessel becoming Opened; only then is the originating parent area instance/entity retired.
+/// Entering any ordinary area clears the pending association, so unrelated entrances retain existing Exit behavior.
+/// </summary>
+internal sealed class VaalSideAreaMemory
+{
+    const int MaxRetired = 64;
+    readonly HashSet<string> _retired = new(StringComparer.Ordinal);
+    readonly Queue<string> _order = new();
+    string _originKey = string.Empty;
+    uint _originEntityId;
+    public bool InSideArea { get; private set; }
+    public bool NeedsCompletionProbe => InSideArea && _originEntityId != 0 && _originKey.Length != 0;
+
+    public void OnAreaEntered(string areaId, string areaKey)
+    {
+        InSideArea = MapIcons.IsVaalSideAreaId(areaId);
+        if (InSideArea) return;
+        _originKey = string.Empty;
+        _originEntityId = 0;
+    }
+
+    public void NoteMapEntrance(string areaKey, uint entityId)
+    {
+        if (InSideArea || entityId == 0 || string.IsNullOrEmpty(areaKey)) return;
+        _originKey = areaKey;
+        _originEntityId = entityId;
+    }
+
+    public bool IsRetired(string areaKey, uint entityId) =>
+        entityId != 0 && _retired.Contains(areaKey + "|" + entityId);
+
+    public bool ObserveCompletion(bool vesselOpened)
+    {
+        if (!NeedsCompletionProbe || !vesselOpened) return false;
+        string key = _originKey + "|" + _originEntityId;
+        _originKey = string.Empty;
+        _originEntityId = 0;
+        if (!_retired.Add(key)) return false;
+        _order.Enqueue(key);
+        while (_retired.Count > MaxRetired && _order.Count > 0) _retired.Remove(_order.Dequeue());
+        return true;
+    }
+}
+
+/// <summary>
 /// Remember which minimap icons were already revealed, per area instance (area id + generation seed). The old set
 /// was cleared on every area change, so completed hidden icons came back after returning from the hideout to the
 /// same map instance, and entity ids from one area could collide with another area.
@@ -298,8 +387,8 @@ internal static class MapIcons
     /// or strongbox is opened through the entity's Opened flag, also while the game still lists a hidden icon.
     /// An Essence monolith is not a monster and is never Alive: while its event is in progress it is Targetable even
     /// though IsAlive=false and Hp=0. Completion clears Targetable, so judging Essence by death hid every live
-    /// monolith. A Syndicate laboratory also stops being targetable when its event is completed; generic entrances
-    /// keep the Exit kind and are unaffected.
+    /// monolith. Generic entrances keep the Exit kind and are unaffected; the Syndicate laboratory gate remains
+    /// targetable after completion, so its retirement is tracked by SyndicateLabMemory from the completion portal.
     /// </summary>
     public static bool IsCompletedEntityIcon(MapIconKind kind, bool hasEntity, bool isAlive, bool isTargetable,
         bool isOpened = false)
@@ -308,7 +397,7 @@ internal static class MapIcons
         return kind switch
         {
             MapIconKind.Shrine or MapIconKind.Delve or MapIconKind.MapOre
-                or MapIconKind.Essence or MapIconKind.SyndicateLab => !isTargetable,
+                or MapIconKind.Essence => !isTargetable,
             MapIconKind.Syndicate => !isAlive,
             MapIconKind.Smuggler or MapIconKind.Strongbox => isOpened,
             _ => false,
@@ -337,7 +426,7 @@ internal static class MapIcons
     /// <summary>
     /// The single completion decision shared by the map-icon layer and the target (path) layer. A revealed icon that
     /// the game hides again is finished for every kind. The per-kind entity rules only add fallbacks for icons the
-    /// game leaves visible (Shrine / Delve / MapOre / Syndicate / Essence / SyndicateLab), and for terminal world
+    /// game leaves visible (Shrine / Delve / MapOre / Syndicate / Essence), and for terminal world
     /// state such as the Blight pump Transitionable=4 or an opened cache. Harvest anchors are complete exactly when
     /// no active extractor / SoulTree signal remains: they must then be omitted from BOTH layers (and never renamed
     /// to 区域出口). Return portals are classified as Exit before reaching this decision.
@@ -494,6 +583,39 @@ internal static class MapIcons
         !icon.IsHidden && icon.EntityId != 0
         && icon.IconId.Equals("EntrancePortal", StringComparison.OrdinalIgnoreCase)
         && string.Equals(metadataPath, "Metadata/MiscellaneousObjects/AreaTransition", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The Research return portal is a plain AreaTransition in the world but uses the dynamic object id range.
+    /// Gateway evidence 2026-12-28 22:27:45: entry gate 0x2001 stayed a low-id map transition; only completed
+    /// Research created 0x4001451 -> (1518,2601). Low-id exits and ordinary objects are never matched.
+    /// </summary>
+    public static bool IsSyndicateLabReturnPortal(WorldEntitySnapshot? entity) =>
+        entity is { } e && e.EntityId >= 0x0400_0000u
+        && string.Equals(e.MetadataPath, "Metadata/MiscellaneousObjects/AreaTransition", StringComparison.OrdinalIgnoreCase);
+
+    public const string VaalVesselMetadata = "Metadata/Chests/SideArea/SideAreaChest";
+
+    /// <summary>Actual WorldAreas.IsVaalArea rows are 1_SideArea*/MapSideArea* (including the three named map layouts).
+    /// This structural check only decides whether a pending named entrance may be resolved inside the entered area.</summary>
+    public static bool IsVaalSideAreaId(string? areaId)
+    {
+        if (string.IsNullOrEmpty(areaId)) return false;
+        if (areaId.StartsWith("MapSideArea", StringComparison.OrdinalIgnoreCase)) return true;
+        int digits = 0;
+        while (digits < areaId.Length && char.IsAsciiDigit(areaId[digits])) digits++;
+        return digits > 0 && areaId.AsSpan(digits).StartsWith("_SideArea", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The existing VaalSideArea icon row, not every generic Exit, is eligible for corrupted-area retirement.
+    /// Ordinary EntrancePortal/AreaTransition/Stairs exits never pass this predicate.</summary>
+    public static bool IsVaalSideAreaEntrance(string? iconId) =>
+        string.Equals(iconId, "VaalSideArea", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Only the native reward chest for the corrupted area, once its Opened state is set, completes the
+    /// pending parent entrance. The world already contains this sealed Vessel on entry, so existence alone is not completion.</summary>
+    public static bool IsOpenedVaalVessel(WorldEntitySnapshot? entity) =>
+        entity is { } e && (e.Kind & WorldEntityKind.Opened) != 0
+        && string.Equals(e.MetadataPath, VaalVesselMetadata, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Coalesces bursty UI-packet invalidations into a bounded full-tree scan cadence. A known large
     /// overlay still rechecks its marker on every probe, and the slow fallback still covers missing events.</summary>

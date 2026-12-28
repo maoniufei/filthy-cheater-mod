@@ -157,7 +157,7 @@ Check(MapIcons.IsCompletedEntityIcon(MapIconKind.Shrine, true, true, false)
     && !MapIcons.IsCompletedEntityIcon(MapIconKind.Smuggler, true, true, true, isOpened: false)
     && MapIcons.IsCompletedEntityIcon(MapIconKind.Essence, true, false, false)
     && !MapIcons.IsCompletedEntityIcon(MapIconKind.Essence, true, false, true)
-    && MapIcons.IsCompletedEntityIcon(MapIconKind.SyndicateLab, true, false, false)
+    && !MapIcons.IsCompletedEntityIcon(MapIconKind.SyndicateLab, true, false, false)
     && !MapIcons.IsCompletedEntityIcon(MapIconKind.SyndicateLab, true, false, true),
     "previously fixed shrine/delve/ore/syndicate/chest/Essence completion rules remain intact");
 var liveMonster = TestEntity(505, WorldEntityKind.Monster | WorldEntityKind.Alive | WorldEntityKind.Targetable);
@@ -300,15 +300,83 @@ Check(MapIcons.ResolveContextKind("Entrance", MapIconKind.Exit, "辛迪加实验
     && MapIcons.LabelForIcon("Entrance", MapIconKind.Exit, "区域入口", "辛迪加实验室(Syndicate Laboratory)") == "辛迪加实验室"
     && MapIcons.LabelForIcon("Entrance", MapIconKind.Exit, "区域入口", "区域入口") == "区域入口",
     "only the native-named Research Entrance gets the SyndicateLab kind/label; other anchors are untouched");
-var labGateway = TestIcon("Entrance", entityId: 820);
+var labGateway = TestIcon("Entrance", entityId: 0x2001);
 var genericGateway = TestIcon("Entrance", entityId: 821);
 var completedPlainGate = TestEntity(820, WorldEntityKind.None, hp: 0);
-var liveLabEntity = TestEntity(820, WorldEntityKind.Targetable, hp: 0);
+var liveLabEntity = TestEntity(0x2001, WorldEntityKind.Targetable, hp: 0);
+// Live 2026-12-28 22:27:45 showed the completed lab gate remained visible and its world state cannot be inferred
+// from IsTargetable. Do not let the old generic completion rule hide it early or claim targetability completes it.
 Check(!MapIcons.IsFinished(labGateway, MapIconKind.SyndicateLab, liveLabEntity, revealed: false)
-    && MapIcons.IsFinished(labGateway, MapIconKind.SyndicateLab, completedPlainGate, revealed: false),
-    "an active targetable lab keeps its label; completed non-targetable lab retires");
+    && !MapIcons.IsFinished(labGateway, MapIconKind.SyndicateLab, completedPlainGate, revealed: false),
+    "laboratory label retirement is dedicated and never inferred from non-targetable generic gate state");
 Check(!MapIcons.IsFinished(genericGateway, MapIconKind.Exit, completedPlainGate, revealed: false),
     "ordinary Entrance gates retain old Exit completion behavior even when non-targetable");
+var labReturn = TestEntity(0x4001451, WorldEntityKind.AreaTransition | WorldEntityKind.Targetable, hp: 0)
+    with { MetadataPath = "Metadata/MiscellaneousObjects/AreaTransition" };
+var ordinaryReturn = labReturn with { EntityId = 0x2001 };
+var labReturnOtherMeta = labReturn with { MetadataPath = "Metadata/MiscellaneousObjects/Portal" };
+Check(MapIcons.IsSyndicateLabReturnPortal(labReturn)
+    && !MapIcons.IsSyndicateLabReturnPortal(ordinaryReturn)
+    && !MapIcons.IsSyndicateLabReturnPortal(labReturnOtherMeta)
+    && !MapIcons.IsSyndicateLabReturnPortal(null),
+    "only the high-id plain AreaTransition created for completed Research identifies the lab return portal");
+var labMemory = new SyndicateLabMemory();
+const string labOrigin = "MapWorldsBeach|1746158830";
+labMemory.OnAreaEntered();
+labMemory.NoteMapPortal(labOrigin, 0x2001);
+Check(labMemory.HasPending && !labMemory.IsRetired(labOrigin, 0x2001), "a live named lab gate is pending, not retired");
+Check(!labMemory.ObserveCompletion(false) && labMemory.HasPending && !labMemory.IsRetired(labOrigin, 0x2001),
+    "no return portal leaves the laboratory label and origin pending");
+Check(labMemory.ObserveCompletion(true) && !labMemory.HasPending && labMemory.IsRetired(labOrigin, 0x2001)
+    && !labMemory.IsRetired(labOrigin, 0x2002) && !labMemory.IsRetired("MapWorldsBeach|999", 0x2001)
+    && !labMemory.ObserveCompletion(true),
+    "lab completion retires only that originating area instance and gate once");
+labMemory.NoteMapPortal(labOrigin, 0x2001);
+labMemory.OnAreaEntered();
+Check(!labMemory.HasPending && labMemory.IsRetired(labOrigin, 0x2001),
+    "leaving clears pending lab work but returning to the same map instance keeps the retired label hidden");
+Check(MapIcons.IsVaalSideAreaId("MapSideArea1_3") && MapIcons.IsVaalSideAreaId("1_SideArea2_6")
+    && MapIcons.IsVaalSideAreaId("MapSideAreaIceValley") && !MapIcons.IsVaalSideAreaId("MapWorldsBeach")
+    && !MapIcons.IsVaalSideAreaId("EndGame_Labyrinth_trials_spinners") && !MapIcons.IsVaalSideAreaId("2_9_SubareaRefinery")
+    && !MapIcons.IsVaalSideAreaId(null),
+    "only the real corrupt/Vaal side-area template ids participate in parent-origin association");
+Check(MapIcons.IsVaalSideAreaEntrance("VaalSideArea") && MapIcons.IsVaalSideAreaEntrance("vaalsidearea")
+    && !MapIcons.IsVaalSideAreaEntrance("VaalSideAreaReturnPortal")
+    && !MapIcons.IsVaalSideAreaEntrance("EntrancePortal") && !MapIcons.IsVaalSideAreaEntrance("AreaTransition"),
+    "only the dedicated VaalSideArea icon row is eligible; ordinary exits stay untouched");
+var sealedVessel = TestEntity(0x4000000, WorldEntityKind.Chest, hp: 0) with { MetadataPath = MapIcons.VaalVesselMetadata };
+var openedVessel = sealedVessel with { Kind = WorldEntityKind.Chest | WorldEntityKind.Opened };
+Check(!MapIcons.IsOpenedVaalVessel(sealedVessel) && MapIcons.IsOpenedVaalVessel(openedVessel)
+    && !MapIcons.IsOpenedVaalVessel(openedVessel with { MetadataPath = "Metadata/Chests/SideArea/Other" })
+    && !MapIcons.IsOpenedVaalVessel(null),
+    "a sealed Vaal Vessel or unrelated opened chest is not completion; only the opened SideAreaChest is");
+var vaalMemory = new VaalSideAreaMemory();
+const string vaalParent = "MapWorldsBeach|1746158830";
+vaalMemory.OnAreaEntered("MapWorldsBeach", vaalParent);
+vaalMemory.NoteMapEntrance(vaalParent, 0x2008);
+Check(!vaalMemory.NeedsCompletionProbe && !vaalMemory.IsRetired(vaalParent, 0x2008),
+    "a parent-map Vaal entrance is remembered but not retired before entering its side area");
+vaalMemory.OnAreaEntered("MapSideArea1_3", "MapSideArea1_3|1888607442");
+Check(vaalMemory.InSideArea && vaalMemory.NeedsCompletionProbe, "entering the real Vaal side area activates completion observation");
+Check(!vaalMemory.ObserveCompletion(false) && !vaalMemory.IsRetired(vaalParent, 0x2008) && vaalMemory.NeedsCompletionProbe,
+    "an unopened vessel inside the corrupted area leaves the parent label pending");
+Check(vaalMemory.ObserveCompletion(true) && vaalMemory.IsRetired(vaalParent, 0x2008)
+    && !vaalMemory.IsRetired(vaalParent, 0x2009) && !vaalMemory.IsRetired("MapWorldsTemple|999", 0x2008)
+    && !vaalMemory.ObserveCompletion(true),
+    "completed corrupted area retires only its originating parent area instance and named entrance");
+vaalMemory.OnAreaEntered("MapWorldsBeach", vaalParent);
+Check(!vaalMemory.InSideArea && vaalMemory.IsRetired(vaalParent, 0x2008),
+    "returning to the parent retains retirement so the corrupt-area label stays hidden");
+vaalMemory.NoteMapEntrance(vaalParent, 0x2009);
+vaalMemory.OnAreaEntered("MapWorldsTemple", "MapWorldsTemple|1");
+Check(!vaalMemory.NeedsCompletionProbe && !vaalMemory.ObserveCompletion(true) && !vaalMemory.IsRetired(vaalParent, 0x2009),
+    "leaving toward an ordinary area discards pending Vaal work and never retires an unfinished entrance");
+var unrelatedVaal = new VaalSideAreaMemory();
+unrelatedVaal.OnAreaEntered("MapSideArea2_1", "MapSideArea2_1|7");
+Check(!unrelatedVaal.NeedsCompletionProbe && !unrelatedVaal.ObserveCompletion(true),
+    "an independently entered Vaal side area without an observed parent entrance retires nothing");
+Check(!MapIcons.IsFinished(TestIcon("VaalSideArea", entityId: 0x2008), MapIconKind.Exit, completedPlainGate, revealed: false),
+    "VaalSideArea remains an ordinary Exit for generic completion; only the dedicated memory retires it");
 var trialMemory = new TrialPortalMemory();
 const string parentKey = "MapWorldsMineralPools|44313";
 trialMemory.OnAreaEntered("MapWorldsMineralPools", parentKey);
