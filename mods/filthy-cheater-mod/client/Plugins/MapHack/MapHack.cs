@@ -230,8 +230,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // One Terrain.GetMinimapIcons() result serves both RefreshTargets and RefreshIcons for this long.
         private const long MinimapIconSharedCacheMs = 2000;
         // Independent of the adaptive MapIcons refresh: a hidden-after-revealed completion must be seen promptly even
-        // when the expensive icon query is backed off to 15 s (or target queries to 30 s).
-        private const long IconLifecycleHeartbeatMs = 1000;
+        // when the expensive icon query is backed off to 15 s (or target queries to 30 s). One snapshot per 2 s also
+        // bounds the expensive native icon enumeration in dense Abyss/Blight areas; it is shared with the icon layer.
+        private const long IconLifecycleHeartbeatMs = 2000;
         // Explicit MaxResults lets the SDK allocate its native snapshot buffer at the right size on the first
         // pass. With the default 256 it calls the native list again whenever the result is larger.
         private const int MobQueryMaxResults = 2048;
@@ -407,6 +408,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private int _uiFrameKnownProbeVisited;
         private double _uiFrameKnownProbeMs;
         private int _uiFrameHeavyTask;
+        private int _uiFrameDeferredHeavyTask;
 
         // Mobs & packs (refreshed every 100 ms, never clustered per frame).
         private readonly Dictionary<uint, MapHackDraw.MobPoint> _mobScratch = new(256);
@@ -1491,6 +1493,17 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
 
             if (picked != 0)
             {
+                double preTaskMs = Stopwatch.GetElapsedTime(perfRenderStart).TotalMilliseconds;
+                if (MapHackPerf.ShouldDeferHeavyTask(picked, preTaskMs))
+                {
+                    // Lifecycle/UI work already consumed this frame's small-work budget. Keep the task overdue and
+                    // retry on the very next render (the lifecycle heartbeat itself will not run again that frame).
+                    _uiFrameDeferredHeavyTask = picked;
+                    picked = 0;
+                }
+            }
+            if (picked != 0)
+            {
                 MapHackPerf.MarkHeavyTask();
                 _uiFrameHeavyTask = picked;
             }
@@ -1674,6 +1687,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _uiFrameKnownProbeVisited = 0;
             _uiFrameKnownProbeMs = 0;
             _uiFrameHeavyTask = 0;
+            _uiFrameDeferredHeavyTask = 0;
         }
 
         /// <summary>Extra INFO-only breakdown for a render callback that the existing generic watchdog will report
@@ -1688,18 +1702,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 double total = MapHackPerf.LastRenderMs;
                 if (total <= core.CriticalTimeForPlugin.Value) return;
                 double unaccounted = MapHackPerf.LastUnaccountedMs;
-                string heavy = _uiFrameHeavyTask switch
-                {
-                    1 => "TerrainParse",
-                    2 => "Mobs",
-                    3 => "Targets",
-                    4 => "Loot",
-                    5 => "PathDispatch",
-                    6 => "Icons",
-                    _ => "none",
-                };
+                string heavy = HeavyTaskName(_uiFrameHeavyTask);
                 string message = FormattableString.Invariant(
-                    $"地图透视 [R] 慢帧分段：total={total:0.###}ms unaccounted={unaccounted:0.###}ms heavy={heavy} | {MapHackPerf.FormatLastFrameSections()} | uiFrame probes={_uiFrameProbes} scanTree={_uiFrameScanTree} quick={_uiFrameQuickRan} topLevel={_uiFrameTopLevelRan}:{_uiFrameTopLevelHit}/{_uiFrameTopLevelMs:0.###}ms fullWalk={_uiFrameFullWalkRan}:{_uiFrameFullWalkHit}/{_uiFrameFullWalkVisited}ctl/{_uiFrameFullWalkMs:0.###}ms knownProbe={_uiFrameKnownProbeRan}:{_uiFrameKnownProbeHit}/{_uiFrameKnownProbeVisited}ctl/{_uiFrameKnownProbeMs:0.###}ms | ui knownLatch={_nativeUiKnownPopupActive} genericLatch={_nativeUiGenericOverlayActive} large={_nativeUiLargeOverlay} hidden={_nativeUiHidden} marker={_nativeUiKnownMarker}");
+                    $"地图透视 [R] 慢帧分段：total={total:0.###}ms unaccounted={unaccounted:0.###}ms heavy={heavy} deferred={HeavyTaskName(_uiFrameDeferredHeavyTask)} icons={_lastMinimapIconCount}/{_lastMapIconCount} | {MapHackPerf.FormatLastFrameSections()} | stages {MapHackPerf.FormatLastFrameStages()} | uiFrame probes={_uiFrameProbes} scanTree={_uiFrameScanTree} quick={_uiFrameQuickRan} topLevel={_uiFrameTopLevelRan}:{_uiFrameTopLevelHit}/{_uiFrameTopLevelMs:0.###}ms fullWalk={_uiFrameFullWalkRan}:{_uiFrameFullWalkHit}/{_uiFrameFullWalkVisited}ctl/{_uiFrameFullWalkMs:0.###}ms knownProbe={_uiFrameKnownProbeRan}:{_uiFrameKnownProbeHit}/{_uiFrameKnownProbeVisited}ctl/{_uiFrameKnownProbeMs:0.###}ms | ui knownLatch={_nativeUiKnownPopupActive} genericLatch={_nativeUiGenericOverlayActive} large={_nativeUiLargeOverlay} hidden={_nativeUiHidden} marker={_nativeUiKnownMarker}");
                 DebugWindow.Logger?.Info(message);
             }
             catch
@@ -1707,6 +1712,17 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 // Diagnostics must never affect rendering or replace the plugin wrapper's own watchdog.
             }
         }
+
+        private static string HeavyTaskName(int task) => task switch
+        {
+            1 => "TerrainParse",
+            2 => "Mobs",
+            3 => "Targets",
+            4 => "Loot",
+            5 => "PathDispatch",
+            6 => "Icons",
+            _ => "none",
+        };
 
         private void ResetAdaptiveRefreshIntervals()
         {
@@ -2140,6 +2156,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             MapHackPerf.Record(MapHackPerfStage.MinimapIcons, ts);
             _minimapIconsCache = icons;
             _minimapIconsCacheAtMs = now;
+            _lastMinimapIconCount = icons.Count;
             return icons;
         }
 
@@ -2278,7 +2295,18 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 if (icon.EntityId != 0) _revealedIconIds.Add(icon.EntityId);
                 if (!TryClassifyMinimapIcon(icon.IconId, out MapTargetKind kind, out string fallbackLabel)) continue;
                 bool hasIconKind = MapIcons.TryClassify(icon.IconId, out MapIconKind iconKind, out _);
-                string nativeName = hasIconKind ? NativeDisplayName(icon.EntityId) : string.Empty;
+                // Dense single-anchor events (hundreds of Abyss cracks, etc.) only need the first live representative.
+                // The kind/label of these non-Harvest kinds cannot change with a native display name, so discard later
+                // duplicates (or a kind the target layer has disabled) before extra/entity lookups and completion work.
+                if (hasIconKind && MapIcons.IsStableSingleEventMarker(iconKind))
+                {
+                    if ((targetMask & (1 << (int)kind)) == 0) continue;
+                    if (MapIcons.HasTakenEventSlot(seenEventKinds, iconKind)) continue;
+                }
+                // Only Exit and Harvest decisions consume the native display name. Other kinds can skip the extra
+                // WorldService query per icon and use their reviewed static label/kind directly.
+                string nativeName = hasIconKind && iconKind is MapIconKind.Exit or MapIconKind.Harvest
+                    ? NativeDisplayName(icon.EntityId) : string.Empty;
                 if (hasIconKind)
                 {
                     iconKind = MapIcons.ResolveContextKind(icon.IconId, iconKind, nativeName);
@@ -2461,11 +2489,20 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 MinimapIconInfo icon = icons[i];
                 if (!MapIcons.ShouldDraw(icon, includeHidden, _revealedIconIds)) continue;
                 if (!MapIcons.TryClassify(icon.IconId, out MapIconKind kind, out string label)) continue;
+                // Hundreds of active Abyss cracks share one single-event objective. Only the first live one can be
+                // drawn; later duplicates must not each pay GetEntityExtra/GetEntity completion lookups. Harvest is
+                // intentionally excluded because its native name decides between Harvest / ordinary Exit / omitted.
+                if (MapIcons.IsStableSingleEventMarker(kind))
+                {
+                    if ((mask & (1u << (int)kind)) == 0) continue;
+                    if (MapIcons.HasTakenEventSlot(seenEventKinds, kind)) continue;
+                }
                 // Harvest's portal is a plain AreaTransition ("Entrance") in this server build. Use its native
                 // display name only for that named exit so normal entrances keep their Exit/区域入口 label.
                 // The HarvestPortal row is also used by both ends of the portal pair: the return side's native
                 // name is the destination map and must not consume the single Harvest event slot before the grove.
-                string nativeName = NativeDisplayName(icon.EntityId);
+                string nativeName = kind is MapIconKind.Exit or MapIconKind.Harvest
+                    ? NativeDisplayName(icon.EntityId) : string.Empty;
                 MapIconKind rawKind = MapIcons.ResolveContextKind(icon.IconId, kind, nativeName);
                 if (rawKind == MapIconKind.Exit && MapIcons.IsAscendancyTrialPortal(icon.IconId, nativeName))
                 {

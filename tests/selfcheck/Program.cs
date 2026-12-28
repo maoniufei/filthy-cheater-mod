@@ -244,6 +244,19 @@ Check(MapIcons.IsSingleEventMarker(MapIconKind.Abyss) && MapIcons.IsSingleEventM
     && !MapIcons.IsSingleEventMarker(MapIconKind.Ritual) && !MapIcons.IsSingleEventMarker(MapIconKind.Strongbox)
     && !MapIcons.IsSingleEventMarker(MapIconKind.Essence) && !MapIcons.IsSingleEventMarker(MapIconKind.Altar),
     "single-event marker set keeps multi-altar/multi-shrine kinds independent");
+uint metadataSeen = 0;
+Check(MapIcons.IsStableSingleEventMarker(MapIconKind.Abyss)
+    && MapIcons.IsStableSingleEventMarker(MapIconKind.Blight)
+    && MapIcons.IsStableSingleEventMarker(MapIconKind.Breach)
+    && !MapIcons.IsStableSingleEventMarker(MapIconKind.Harvest)
+    && !MapIcons.IsStableSingleEventMarker(MapIconKind.Exit)
+    && !MapIcons.IsStableSingleEventMarker(MapIconKind.Strongbox)
+    && !MapIcons.HasTakenEventSlot(metadataSeen, MapIconKind.Abyss)
+    && MapIcons.TryTakeEventSlot(ref metadataSeen, MapIconKind.Abyss)
+    && MapIcons.HasTakenEventSlot(metadataSeen, MapIconKind.Abyss)
+    && !MapIcons.HasTakenEventSlot(metadataSeen, MapIconKind.Blight)
+    && !MapIcons.HasTakenEventSlot(metadataSeen, MapIconKind.Strongbox),
+    "stable single-event duplicates can skip metadata/completion lookups; Harvest stays name-dependent and multi-instance kinds stay independent");
 var list = new List<MapIcon>();
 MapIcons.AddDeduped(list, new MapIcon(MapIconKind.Shrine, "Shrine", 10, 10, 0, 0, 0));
 MapIcons.AddDeduped(list, new MapIcon(MapIconKind.Shrine, "Shrine", 12, 11, 0, 0, 0));
@@ -408,8 +421,25 @@ Check(!MapIcons.ShouldScanNativeUiTree(invalidated: true, knownPopupActive: fals
     && !MapIcons.ShouldScanNativeUiTree(invalidated: true, knownPopupActive: true, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500)
     && MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: true, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
     && MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: false, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
-    && !MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: false, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500),
+&& !MapIcons.ShouldScanNativeUiTree(invalidated: false, knownPopupActive: false, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500),
     "bursty invalidations coalesce to the bounded full-tree cadence; active known popup never forces a full walk, events/fallback stay bounded");
+Check(!MapHackPerf.ShouldDeferHeavyTask(0, 99)
+    && !MapHackPerf.ShouldDeferHeavyTask(6, 0)
+    && !MapHackPerf.ShouldDeferHeavyTask(6, MapHackPerf.HeavyTaskDeferBudgetMs - 0.001)
+    && MapHackPerf.ShouldDeferHeavyTask(6, MapHackPerf.HeavyTaskDeferBudgetMs)
+    && MapHackPerf.ShouldDeferHeavyTask(3, 50)
+    && MapHackPerf.ShouldDeferHeavyTask(2, MapHackPerf.HeavyTaskDeferBudgetMs),
+    "a due heavy task runs on a cheap frame but is deferred once earlier lifecycle/UI work has consumed the frame budget");
+MapHackPerf.Reset();
+MapHackPerf.BeginFrame();
+MapHackPerf.RecordMs(MapHackPerfStage.MinimapIcons, 23.5);
+MapHackPerf.RecordMs(MapHackPerfStage.Icons, 41.25);
+string stageBreakdown = MapHackPerf.FormatLastFrameStages();
+Check(stageBreakdown.Contains("MinimapIcons=23.5", StringComparison.Ordinal)
+    && stageBreakdown.Contains("Icons=41.25", StringComparison.Ordinal)
+    && !stageBreakdown.Contains("Targets", StringComparison.Ordinal),
+    "slow-frame stage breakdown lists render-thread samples for the completed frame only");
+MapHackPerf.Reset();
 if (args is ["maphack-icons"]) { Console.WriteLine("all ok"); return; }
 
 var map = new MapHackSettings();

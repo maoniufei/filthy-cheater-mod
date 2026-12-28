@@ -102,6 +102,10 @@ internal static class MapHackPerf
 
     private static readonly StageData[] StageStats = CreateStageStats(StageCount);
     private static readonly StageData[] SpanStats = CreateStageStats(SpanCount);
+    // Render-thread stage samples for the in-progress frame only. Used by the already-slow INFO breakdown;
+    // background/worker stages are deliberately excluded so they cannot be attributed to the render callback.
+    private static readonly double[] FrameStageMs = new double[StageCount];
+    private static int _frameThreadId;
     private static readonly StageData RenderStats = new();
     private static readonly double[] FrameMs = new double[FrameCapacity];
     private static readonly int[] LinesPerFrame = new int[FrameCapacity];
@@ -180,6 +184,8 @@ internal static class MapHackPerf
             _haveLastTs = true;
             if (_windowStartTs == 0) _windowStartTs = now;
             Array.Clear(FrameSpanMs, 0, FrameSpanMs.Length);
+            Array.Clear(FrameStageMs, 0, FrameStageMs.Length);
+            _frameThreadId = Environment.CurrentManagedThreadId;
         }
         Interlocked.Exchange(ref _frameLines, 0);
         Interlocked.Exchange(ref _frameShapes, 0);
@@ -192,8 +198,21 @@ internal static class MapHackPerf
     public static void RecordMs(MapHackPerfStage stage, double ms)
     {
         if (double.IsNaN(ms) || ms < 0) return;
-        lock (Gate) StageStats[(int)stage].Add(ms);
+        int i = (int)stage;
+        if ((uint)i >= StageCount) return;
+        lock (Gate)
+        {
+            StageStats[i].Add(ms);
+            if (_frameThreadId == Environment.CurrentManagedThreadId) FrameStageMs[i] += ms;
+        }
     }
+
+    /// <summary>Picked heavy work is postponed to the next render when earlier sections of this frame have already
+    /// consumed this much budget. Prevailing lifecycle/UI work is then allowed to finish alone instead of stacking.</summary>
+    public const double HeavyTaskDeferBudgetMs = 8.0;
+
+    public static bool ShouldDeferHeavyTask(int pickedTask, double preTaskMs) =>
+        pickedTask != 0 && preTaskMs >= HeavyTaskDeferBudgetMs;
 
     /// <summary>
     /// Closes one non-overlapping top-level section at now and returns a timestamp for the next section.
@@ -291,6 +310,24 @@ internal static class MapHackPerf
         return text.ToString();
     }
 
+    /// <summary>Read-only nonzero render-thread stage samples for the most recently completed frame. Some stages are
+    /// nested parents/sub-steps, so this is an attribution aid rather than another sum of non-overlapping sections.</summary>
+    public static string FormatLastFrameStages()
+    {
+        var text = new StringBuilder(160);
+        lock (Gate)
+        {
+            for (int i = 0; i < StageCount; i++)
+            {
+                if (FrameStageMs[i] <= 0) continue;
+                if (text.Length > 0) text.Append(' ');
+                text.Append(((MapHackPerfStage)i).ToString()).Append('=')
+                    .Append(FrameStageMs[i].ToString("0.###", CultureInfo.InvariantCulture));
+            }
+        }
+        return text.Length == 0 ? "none" : text.ToString();
+    }
+
     public static void AddLines(int count)
     {
         if (count > 0) Interlocked.Add(ref _frameLines, count);
@@ -353,6 +390,8 @@ internal static class MapHackPerf
             for (int i = 0; i < SpanStats.Length; i++) SpanStats[i].Reset();
             RenderStats.Reset();
             Array.Clear(FrameSpanMs, 0, FrameSpanMs.Length);
+            Array.Clear(FrameStageMs, 0, FrameStageMs.Length);
+            _frameThreadId = 0;
             _lastRenderMs = 0;
             _lastUnaccountedMs = 0;
             _maxUnaccountedMs = 0;

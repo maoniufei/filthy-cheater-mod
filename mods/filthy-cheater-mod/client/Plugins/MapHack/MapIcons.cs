@@ -365,6 +365,17 @@ internal static class MapIcons
         return true;
     }
 
+    /// <summary>True after this refresh pass already accepted a live representative of a single-event kind.
+    /// Dense Abyss cracks and similar anchors can have hundreds of native rows; only one needs entity lookups.</summary>
+    public static bool HasTakenEventSlot(uint seenKinds, MapIconKind kind) =>
+        (seenKinds & (1u << (int)kind)) != 0;
+
+    /// <summary>Single-event kinds whose kind/label/completion decision cannot change with the native display name.
+    /// Harvest is excluded because HarvestPortal may resolve to an Exit or be omitted by that context; Exit is not a
+    /// single-event kind. Stable duplicates can be discarded before per-entity extra/entity lookups.</summary>
+    public static bool IsStableSingleEventMarker(MapIconKind kind) =>
+        kind != MapIconKind.Harvest && IsSingleEventMarker(kind);
+
     /// <summary>
     /// Hidden icons are shown before discovery, but once the game has revealed an icon it must not come back
     /// when it turns hidden again after completion/opening. The area reset clears the remembered ids.
