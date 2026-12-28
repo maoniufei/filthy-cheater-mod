@@ -123,14 +123,16 @@ Check(!MapIcons.IsHarvestActivityIcon("HarvestHorticraftingStation", isHidden: f
     "persistent garden objects or the portal alone cannot keep a finished Harvest label active");
 
 var essenceIcon = TestIcon("Essence", hidden: true, entityId: 202);
-var liveEssence = TestEntity(202, WorldEntityKind.Targetable | WorldEntityKind.Alive);
-var deadEssence = liveEssence with { Kind = WorldEntityKind.Targetable, Hp = 0 };
-Check(!liveEssence.IsMonster && liveEssence.IsAlive && liveEssence.Hp > 0
+// Real monolith wire record: non-monster, IsAlive=false, Hp=0 even while active. Server only clears Targetable at
+// completion. The former test invented IsAlive=true/Hp>0 and therefore masked the bug that hid every live Essence.
+var liveEssence = TestEntity(202, WorldEntityKind.Targetable, hp: 0);
+var finishedEssence = liveEssence with { Kind = WorldEntityKind.None };
+Check(!liveEssence.IsMonster && !liveEssence.IsAlive && liveEssence.Hp == 0 && liveEssence.IsTargetable
     && !MapIcons.IsFinished(essenceIcon, MapIconKind.Essence, liveEssence, revealed: false),
-    "an alive non-monster Essence marker is not completed");
-Check(!deadEssence.IsMonster && !deadEssence.IsAlive && deadEssence.Hp <= 0
-    && MapIcons.IsFinished(essenceIcon, MapIconKind.Essence, deadEssence, revealed: false),
-    "a dead non-monster Essence marker is finished even hidden and not remembered as revealed");
+    "a live targetable Essence monolith stays eligible although non-monsters have IsAlive=false/Hp=0");
+Check(!finishedEssence.IsTargetable
+    && MapIcons.IsFinished(essenceIcon, MapIconKind.Essence, finishedEssence, revealed: false),
+    "a completed non-targetable Essence monolith is finished even hidden and not remembered as revealed");
 
 var blightIcon = TestIcon("BlightCore", entityId: 303);
 var rawPump = TestEntity(303, WorldEntityKind.Targetable | WorldEntityKind.Alive, hp: 40);
@@ -154,7 +156,9 @@ Check(MapIcons.IsCompletedEntityIcon(MapIconKind.Shrine, true, true, false)
     && MapIcons.IsCompletedEntityIcon(MapIconKind.Strongbox, true, true, true, isOpened: true)
     && !MapIcons.IsCompletedEntityIcon(MapIconKind.Smuggler, true, true, true, isOpened: false)
     && MapIcons.IsCompletedEntityIcon(MapIconKind.Essence, true, false, false)
-    && !MapIcons.IsCompletedEntityIcon(MapIconKind.Essence, true, true, true),
+    && !MapIcons.IsCompletedEntityIcon(MapIconKind.Essence, true, false, true)
+    && MapIcons.IsCompletedEntityIcon(MapIconKind.SyndicateLab, true, false, false)
+    && !MapIcons.IsCompletedEntityIcon(MapIconKind.SyndicateLab, true, false, true),
     "previously fixed shrine/delve/ore/syndicate/chest/Essence completion rules remain intact");
 var liveMonster = TestEntity(505, WorldEntityKind.Monster | WorldEntityKind.Alive | WorldEntityKind.Targetable);
 var deadMonster = liveMonster with { Kind = WorldEntityKind.Monster | WorldEntityKind.Targetable, Hp = 0 };
@@ -193,7 +197,7 @@ foreach (var (anchor, expectedKind, expectedLabel) in new (string, MapIconKind, 
              ("AfflictionInitiator", MapIconKind.Delirium, "惊悸迷雾"),
              ("DeliriumBoss1", MapIconKind.Delirium, "惊悸迷雾"),
              ("DeliriumBossFinal", MapIconKind.Delirium, "惊悸迷雾"),
-             ("RitualRune", MapIconKind.Ritual, "仪式"),
+             ("RitualRune", MapIconKind.Ritual, "驱灵祭坛"),
              ("ExpeditionDetonator", MapIconKind.Expedition, "先祖秘藏"),
              ("ExpeditionBoss", MapIconKind.Expedition, "先祖秘藏"),
              ("LegionInitiator", MapIconKind.Legion, "永恒军团"),
@@ -202,6 +206,9 @@ foreach (var (anchor, expectedKind, expectedLabel) in new (string, MapIconKind, 
              ("IncursionArchitectReplace", MapIconKind.Incursion, "穿越"),
              ("IncursionArchitectUpgrade", MapIconKind.Incursion, "穿越"),
              ("Labyrinth", MapIconKind.Trial, "试炼"),
+             ("MercenaryEncounter", MapIconKind.Mercenary, "佣兵"),
+             ("CrucibleForge", MapIconKind.Crucible, "熔炉"),
+             ("FaridunHourglass", MapIconKind.MapOre, "奇术沙漏"),
          })
 {
     Check(MapIcons.TryClassify(anchor, out var actualKind, out var actualLabel)
@@ -285,19 +292,88 @@ Check(!MapIcons.IsKnownNativeBlockingMarker("HUD", "背叛者帮助")
     && !MapIcons.IsKnownNativeBlockingMarker("BetrayalTraitorInfoChild", "地图")
     && !MapIcons.IsKnownNativeBlockingMarker("betrayaltraitorinfo", ""),
     "native blocking markers are exact names, not HUD/legend buttons, prefixes or loose case matches");
+Check(MapIcons.ResolveContextKind("Entrance", MapIconKind.Exit, "辛迪加实验室") == MapIconKind.SyndicateLab
+    && MapIcons.ResolveContextKind("Entrance", MapIconKind.Exit, "Syndicate Laboratory") == MapIconKind.SyndicateLab
+    && MapIcons.ResolveContextKind("Entrance", MapIconKind.Exit, "区域入口") == MapIconKind.Exit
+    && MapIcons.ResolveContextKind("EntrancePortal", MapIconKind.Exit, "辛迪加实验室") == MapIconKind.Exit
+    && MapIcons.ResolveContextKind("Shrine", MapIconKind.Shrine, "辛迪加实验室") == MapIconKind.Shrine
+    && MapIcons.LabelForIcon("Entrance", MapIconKind.Exit, "区域入口", "辛迪加实验室(Syndicate Laboratory)") == "辛迪加实验室"
+    && MapIcons.LabelForIcon("Entrance", MapIconKind.Exit, "区域入口", "区域入口") == "区域入口",
+    "only the native-named Research Entrance gets the SyndicateLab kind/label; other anchors are untouched");
+var labGateway = TestIcon("Entrance", entityId: 820);
+var genericGateway = TestIcon("Entrance", entityId: 821);
+var completedPlainGate = TestEntity(820, WorldEntityKind.None, hp: 0);
+var liveLabEntity = TestEntity(820, WorldEntityKind.Targetable, hp: 0);
+Check(!MapIcons.IsFinished(labGateway, MapIconKind.SyndicateLab, liveLabEntity, revealed: false)
+    && MapIcons.IsFinished(labGateway, MapIconKind.SyndicateLab, completedPlainGate, revealed: false),
+    "an active targetable lab keeps its label; completed non-targetable lab retires");
+Check(!MapIcons.IsFinished(genericGateway, MapIconKind.Exit, completedPlainGate, revealed: false),
+    "ordinary Entrance gates retain old Exit completion behavior even when non-targetable");
+var trialMemory = new TrialPortalMemory();
+const string parentKey = "MapWorldsMineralPools|44313";
+trialMemory.OnAreaEntered("MapWorldsMineralPools", parentKey);
+trialMemory.NoteMapTrialPortal(parentKey, 900, false);
+Check(trialMemory.CurrentOriginEntityId == 900 && trialMemory.CurrentOriginKey == parentKey,
+    "a visible named trial gate records its originating map instance and entity id");
+trialMemory.OnAreaEntered("EndGame_Labyrinth_trials_spinners", "trialSeed");
+Check(trialMemory.InTrialArea && trialMemory.CurrentOriginEntityId == 900,
+    "entering the trial area retains the exact parent origin for completion association");
+var trialEntryIcon = TestIcon("EntrancePortal", entityId: 910);
+var trialReturnIcon = TestIcon("EntrancePortal", entityId: 911);
+Check(!MapIcons.IsTrialReturnCompletionPortal(trialEntryIcon, "Metadata/QuestObjects/Labyrinth/LabyrinthTrialPortal")
+    && !MapIcons.IsTrialReturnCompletionPortal(TestIcon("EntrancePortal", hidden: true, entityId: 911), "Metadata/MiscellaneousObjects/AreaTransition")
+    && !MapIcons.IsTrialReturnCompletionPortal(trialReturnIcon, null)
+    && !MapIcons.IsTrialReturnCompletionPortal(TestIcon("Entrance", entityId: 911), "Metadata/MiscellaneousObjects/AreaTransition")
+    && MapIcons.IsTrialReturnCompletionPortal(trialReturnIcon, "Metadata/MiscellaneousObjects/AreaTransition"),
+    "only the created visible plain AreaTransition EntrancePortal marks trial completion");
+Check(!trialMemory.NoteTrialReturnPortal(false) && !trialMemory.IsRetired(parentKey, 900)
+    && trialMemory.NoteTrialReturnPortal(true) && !trialMemory.NoteTrialReturnPortal(true)
+    && trialMemory.IsRetired(parentKey, 900) && !trialMemory.IsRetired(parentKey, 911)
+    && !trialMemory.IsRetired("MapWorldsTemple|999", 900),
+    "completion retires only the originating map instance and trial gate, not other trials/entities");
+trialMemory.OnAreaEntered("MapWorldsMineralPools", parentKey);
+Check(!trialMemory.InTrialArea && trialMemory.CurrentOriginEntityId == 0 && trialMemory.IsRetired(parentKey, 900),
+    "returning to the parent preserves the retired origin while clearing pending-origin state");
+Check(!MapIcons.ShouldScanNativeUiTree(invalidated: true, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 100, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: true, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 500, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: true, fallbackDue: false, sinceLastScanMs: 0, minEventIntervalMs: 500)
+    && MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: false, fallbackDue: true, sinceLastScanMs: 0, minEventIntervalMs: 500)
+    && !MapIcons.ShouldScanNativeUiTree(invalidated: false, largeOverlayActive: false, fallbackDue: false, sinceLastScanMs: 50000, minEventIntervalMs: 500),
+    "bursty UI invalidations coalesce to the bounded full-tree cadence; known overlays and fallback still scan");
 if (args is ["maphack-icons"]) { Console.WriteLine("all ok"); return; }
 
 var map = new MapHackSettings();
-Check(map.IconKinds.Value == (1u << Enum.GetValues<MapIconKind>().Length) - 1 && map.IsTargetEnabled(MapTargetKind.Boss), "every icon kind and target is on at first");
+int kindCount = Enum.GetValues<MapIconKind>().Length;
+uint allKinds = (1u << kindCount) - 1;
+uint addedKinds = (1u << (int)MapIconKind.Mercenary) | (1u << (int)MapIconKind.Crucible) | (1u << (int)MapIconKind.SyndicateLab);
+Check(kindCount == 28 && map.IconKinds.Value == allKinds && map.IsTargetEnabled(MapTargetKind.Boss), "every icon kind and target is on at first");
+Check(MapIcons.KindLabels.Length == kindCount && map.IconKinds.DisplayNames?.Length == kindCount
+    && MapIcons.KindLabels[8] == "驱灵祭坛" && map.IconKinds.DisplayNames[8] == "驱灵祭坛"
+    && MapIcons.KindLabels[(int)MapIconKind.Mercenary] == "佣兵"
+    && MapIcons.KindLabels[(int)MapIconKind.Crucible] == "熔炉"
+    && MapIcons.KindLabels[(int)MapIconKind.SyndicateLab] == "辛迪加实验室",
+    "every glyph/caption and settings display name follows the enum order; Ritual is 驱灵祭坛 in both");
 map.IconKinds.Load(Json("""["shrine", "Strongbox", "nope"]"""));
-Check(map.IconKinds.Value == ((1u << (int)MapIconKind.Shrine) | (1u << (int)MapIconKind.Strongbox)), "icon kind names to mask");
+Check(map.IconKinds.Value == ((1u << (int)MapIconKind.Shrine) | (1u << (int)MapIconKind.Strongbox) | addedKinds), "icon kind names to mask; legacy files enable appended kinds not yet available in that version");
+string names25 = JsonSerializer.Serialize(Enum.GetNames<MapIconKind>().Take(25).ToArray());
+var oldIconSettings = new MapHackSettings();
+oldIconSettings.IconKinds.Load(Json(names25));
+Check(oldIconSettings.IconKinds.Value == allKinds, "the real pre-change 25-name settings list migrates to all 28 kinds without losing existing choices");
+oldIconSettings.IconKinds.Value &= ~(1u << (int)MapIconKind.Mercenary);
+string newIconJson = SettingsContainer.ToJson(oldIconSettings).ToJsonString();
+var reloadedIconSettings = new MapHackSettings();
+SettingsContainer.FromJson(reloadedIconSettings, Json(newIconJson));
+Check(!reloadedIconSettings.IconKinds[(int)MapIconKind.Mercenary]
+    && reloadedIconSettings.IconKinds[(int)MapIconKind.Crucible] && reloadedIconSettings.IconKinds[(int)MapIconKind.SyndicateLab]
+    && newIconJson.Contains("__iconKindsSchema2", StringComparison.Ordinal),
+    "after a migrated save, an explicit opt-out of a new kind persists as off across reload");
 SettingsContainer.FromJson(map, Json("""{"MaxTraceTargets": 99, "MobMinRarity": "rare", "Reveal": "yes", "Hotkey": "junk", "LargeMapZoom": 1.5, "Gone": 1}"""));
 Check(map.MaxTraceTargets == 12 && map.MobMinRarity.Index == 2 && map.Reveal && map.Hotkey.Name == "F9" && map.LargeMapZoom == 1.5f, "settings: clamped, any spelling, wrong types ignored");
 var copy = new MapHackSettings();
 SettingsContainer.FromJson(copy, Json(SettingsContainer.ToJson(map).ToJsonString()));
 Check(SettingsContainer.ToJson(copy).ToJsonString() == SettingsContainer.ToJson(map).ToJsonString(), "settings read back as written");
 List<SettingsHolder> menu = SettingsParser.Parse(map);
-Check(menu.Select(m => m.Name).SequenceEqual(["Toggle key", "Map", "Trace lines and target icons", "Monsters", "Map icons"]) && menu[1].Children.Count == 4, "menu groups by index and parentIndex");
+Check(menu.Select(m => m.Name).SequenceEqual(["切换快捷键", "地图", "路径线", "怪物", "地图图标"]) && menu[1].Children.Count == 6, "menu groups by index and parentIndex");
 
 if (args is not ["host"]) LogicCheck.Run(Check);
 if (args is not ["logic"]) HostCheck.Run(Check);

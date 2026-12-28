@@ -98,9 +98,12 @@ internal sealed class MapHackSettings : ISettings
     {
         DisplayNames =
         [
-            "传送点", "检查点", "区域出口", "神龛", "保险箱", "精华", "裂隙", "深渊", "仪式", "先祖秘藏", "永恒军团", "菌潮",
+            "传送点", "检查点", "区域出口", "神龛", "保险箱", "精华", "裂隙", "深渊", "驱灵祭坛", "先祖秘藏", "永恒军团", "菌潮",
             "古灵庄园", "惊悸迷雾", "最后通牒", "夺宝奇兵", "不朽辛迪加", "穿越", "地心探索", "祭坛", "走私者秘藏", "试炼", "开关", "任务", "矿藏",
+            "佣兵", "熔炉", "辛迪加实验室",
         ],
+        LegacyValueCount = 25,
+        SavedSchemaMarker = "__iconKindsSchema2",
     };
 
     public bool IsTargetEnabled(MapTargetKind kind) => TraceTargets[(int)kind];
@@ -241,6 +244,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // A full native-UI-tree walk costs ~16 ms in a busy area.  Known panels are covered by IsPanelOpen and
         // server UI packets; this fallback only exists for client-created windows without any event.
         private const long NativeUiTreeFallbackIntervalMs = 30000;
+        // Server UI packets can be frequent during league encounters. Do not amplify each packet into a full-tree
+        // walk: coalesce them to at most one event-driven scan per this interval. Marker checks remain active.
+        private const long NativeUiTreeEventMinIntervalMs = 500;
         private const float MinMapOpacity = 10f;
         private const int MaxLootStars = 24;
         private const float MinLargeMapZoom = 0.4f;
@@ -406,6 +412,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // Icons first seen non-hidden are "revealed". If the game marks one hidden again (event complete, box
         // opened), "show hidden icons" must not resurrect it as a stale label.
         private readonly IconRevealMemory _revealedIconMemory = new();
+        private readonly TrialPortalMemory _trialPortalMemory = new();
+        private string _areaInstanceKey = string.Empty;
         private HashSet<uint> _revealedIconIds = [];
         private long _lastIconRefreshMs;
         private long _lastIconLifecycleMs;
@@ -790,11 +798,14 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 bool uiSetChanged = _nativeUiDirty;
                 _nativeUiDirty = false;
                 _lastNativeUiProbeMs = now;
-                // Walk the UI tree only when an event says the window set changed, while an unknown large
-                // overlay is hiding MapHack (to notice its close), or at a slow fallback cadence for
-                // client-created windows.  A known panel uses IsPanelOpen and must not trigger the tree walk.
-                bool scanTree = uiSetChanged || _nativeUiLargeOverlay
-                    || now - _lastNativeUiTreeProbeMs >= NativeUiTreeFallbackIntervalMs;
+                // Walk the UI tree when an event says the window set changed, while an unknown large overlay is
+                // hiding MapHack (to notice its close), or at the slow fallback cadence. A known panel uses
+                // IsPanelOpen and does not trigger the walk. Bursty events are retained as one pending invalidation
+                // and coalesced into the next allowed full scan instead of walking once per event/frame.
+                bool treeFallbackDue = now - _lastNativeUiTreeProbeMs >= NativeUiTreeFallbackIntervalMs;
+                bool scanTree = MapIcons.ShouldScanNativeUiTree(uiSetChanged, _nativeUiLargeOverlay, treeFallbackDue,
+                    now - _lastNativeUiTreeProbeMs, NativeUiTreeEventMinIntervalMs);
+                if (uiSetChanged && !scanTree) _nativeUiDirty = true;
                 if (scanTree) _lastNativeUiTreeProbeMs = now;
                 if (IsNativeUiCoveringMap(scanTree))
                 {
@@ -868,6 +879,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
 
         private void OnAreaEntered(AreaEventArgs args)
         {
+            _areaInstanceKey = args.AreaId + "|" + args.Seed;
+            _trialPortalMemory.OnAreaEntered(args.AreaId, _areaInstanceKey);
             InvalidateAreaState(keepAreaId: args.AreaId);
             _revealedIconIds = _revealedIconMemory.ForArea(args.AreaId + "|" + args.Seed);
             SyncServerSubscription(force: true);
@@ -1202,14 +1215,48 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 _lastIconLifecycleMs = now;
                 IReadOnlyList<MinimapIconInfo> live = GetMinimapIconsCached(IconLifecycleHeartbeatMs);
                 bool visibilityChanged = false;
+                bool trialCompleted = false;
                 for (int i = 0; i < live.Count; i++)
                 {
                     MinimapIconInfo life = live[i];
                     if (life.EntityId == 0 || string.IsNullOrEmpty(life.IconId)) continue;
                     if (!life.IsHidden) _revealedIconIds.Add(life.EntityId);
                     else if (_revealedIconIds.Contains(life.EntityId)) visibilityChanged = true;
+                    if (_trialPortalMemory.InTrialArea && !life.IsHidden
+                        && life.IconId.Equals("EntrancePortal", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // The completion return portal is created as a plain AreaTransition with EntrancePortal.
+                        // Its entity metadata distinguishes it from the LabyrinthTrialPortal entry gate.
+                        WorldEntitySnapshot? trialEntity = _context.Game.World.GetEntity(life.EntityId);
+                        if (MapIcons.IsTrialReturnCompletionPortal(life, trialEntity?.MetadataPath)
+                            && _trialPortalMemory.NoteTrialReturnPortal(true)) trialCompleted = true;
+                    }
                 }
                 if (visibilityChanged) _lastIconRefreshMs = 0;
+                // Native visible icons do not hide reliably when a monster dies. The adaptive icon refresh may be
+                // backed off for seconds; probe the bounded drawn-icon snapshot once per heartbeat and pull the next
+                // refresh forward as soon as a monster is dead, so its stale label cannot linger.
+                bool drawnMonsterDied = false;
+                if (!visibilityChanged)
+                {
+                    for (int i = 0; i < _icons.Length; i++)
+                    {
+                        MapIcon drawn = _icons[i];
+                        if (drawn.EntityId == 0) continue;
+                        WorldEntitySnapshot? drawnEntity = _context.Game.World.GetEntity(drawn.EntityId);
+                        if (drawnEntity is { IsMonster: true } monster && (!monster.IsAlive || monster.Hp <= 0))
+                        {
+                            drawnMonsterDied = true;
+                            break;
+                        }
+                    }
+                }
+                if (drawnMonsterDied) _lastIconRefreshMs = 0;
+                if (trialCompleted)
+                {
+                    _lastIconRefreshMs = 0;
+                    _lastTargetRefreshMs = 0;
+                }
                 bool harvestActivity = HasVisibleHarvestActivity(live);
                 if (harvestActivity != _lastHarvestActivity)
                 {
@@ -2026,6 +2073,17 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 if (!TryClassifyMinimapIcon(icon.IconId, out MapTargetKind kind, out string fallbackLabel)) continue;
                 bool hasIconKind = MapIcons.TryClassify(icon.IconId, out MapIconKind iconKind, out _);
                 string nativeName = hasIconKind ? NativeDisplayName(icon.EntityId) : string.Empty;
+                if (hasIconKind)
+                {
+                    iconKind = MapIcons.ResolveContextKind(icon.IconId, iconKind, nativeName);
+                    if (iconKind == MapIconKind.Exit && MapIcons.IsAscendancyTrialPortal(icon.IconId, nativeName))
+                    {
+                        if (_trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                        if (!icon.IsHidden)
+                            _trialPortalMemory.NoteMapTrialPortal(_areaInstanceKey, icon.EntityId,
+                                _trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId));
+                    }
+                }
                 // LocalExile creates the portal as a plain AreaTransition with a generic icon. Its native display
                 // name is still 古灵庄园/Sacred Grove. The shared resolver promotes a named Exit only while Harvest
                 // is active; with no activity it returns null for BOTH shapes of forward anchor. That omission is
@@ -2192,7 +2250,15 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 // The HarvestPortal row is also used by both ends of the portal pair: the return side's native
                 // name is the destination map and must not consume the single Harvest event slot before the grove.
                 string nativeName = NativeDisplayName(icon.EntityId);
-                MapIconKind rawKind = kind;
+                MapIconKind rawKind = MapIcons.ResolveContextKind(icon.IconId, kind, nativeName);
+                if (rawKind == MapIconKind.Exit && MapIcons.IsAscendancyTrialPortal(icon.IconId, nativeName))
+                {
+                    // Only the parent-map gate whose trial produced the completion return portal is retired.
+                    if (_trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId)) continue;
+                    if (!icon.IsHidden)
+                        _trialPortalMemory.NoteMapTrialPortal(_areaInstanceKey, icon.EntityId,
+                            _trialPortalMemory.IsRetired(_areaInstanceKey, icon.EntityId));
+                }
                 label = MapIcons.LabelForIcon(icon.IconId, rawKind, label, nativeName);
                 // Same pure Harvest-anchor resolver as the target layer: active forward anchors are Harvest;
                 // finished forward anchors return null and are omitted (never renamed); only the grove-side return

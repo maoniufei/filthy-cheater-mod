@@ -6,9 +6,61 @@ internal enum MapIconKind : byte
 {
     Waypoint, Checkpoint, Exit, Shrine, Strongbox, Essence, Breach, Abyss, Ritual, Expedition, Legion, Blight, Harvest,
     Delirium, Ultimatum, Heist, Syndicate, Incursion, Delve, Altar, Smuggler, Trial, Switch, Quest, MapOre,
+    // Appended only: existing persisted names keep their bit positions. ChoicesNode's migration enables these for
+    // legacy settings files, while a settings save written by this version records its explicit choices.
+    Mercenary, Crucible, SyndicateLab,
 }
 
 internal readonly record struct MapIcon(MapIconKind Kind, string Label, float Gx, float Gy, float Wx, float Wy, float Wz, uint EntityId = 0);
+
+/// <summary>
+/// Remembers which map gate led into the current Ascendancy trial area. LocalExile leaves that map-side EntrancePortal
+/// visible after the trial is completed; the trial area itself reveals the completion by creating a plain return
+/// AreaTransition (EntrancePortal). Retire only the originating area instance + entity id, so other unfinished trials
+/// and ordinary entrances remain untouched. The completed set is intentionally small and process-local; it is not a
+/// substitute for native state and is rebuilt when the game reloads.
+/// </summary>
+internal sealed class TrialPortalMemory
+{
+    const int MaxRetired = 64;
+    readonly HashSet<string> _retired = new(StringComparer.Ordinal);
+    readonly Queue<string> _order = new();
+    string _originKey = string.Empty;
+    uint _originEntityId;
+    public bool InTrialArea { get; private set; }
+
+    public void OnAreaEntered(string areaId, string areaKey)
+    {
+        InTrialArea = !string.IsNullOrEmpty(areaId)
+            && areaId.StartsWith("EndGame_Labyrinth_trials_", StringComparison.OrdinalIgnoreCase);
+        if (InTrialArea) return;
+        _originKey = string.Empty;
+        _originEntityId = 0;
+    }
+
+    public void NoteMapTrialPortal(string areaKey, uint entityId, bool retired)
+    {
+        if (InTrialArea || retired || entityId == 0 || string.IsNullOrEmpty(areaKey)) return;
+        _originKey = areaKey;
+        _originEntityId = entityId;
+    }
+
+    public bool IsRetired(string areaKey, uint entityId) =>
+        entityId != 0 && _retired.Contains(areaKey + "|" + entityId);
+
+    public string CurrentOriginKey => _originKey;
+    public uint CurrentOriginEntityId => _originEntityId;
+
+    public bool NoteTrialReturnPortal(bool isCompletedReturnPortal)
+    {
+        if (!InTrialArea || !isCompletedReturnPortal || _originEntityId == 0 || _originKey.Length == 0) return false;
+        string key = _originKey + "|" + _originEntityId;
+        if (!_retired.Add(key)) return false;
+        _order.Enqueue(key);
+        while (_retired.Count > MaxRetired && _order.Count > 0) _retired.Remove(_order.Dequeue());
+        return true;
+    }
+}
 
 /// <summary>
 /// Remember which minimap icons were already revealed, per area instance (area id + generation seed). The old set
@@ -73,6 +125,9 @@ internal static class MapIcons
         ("Sw", OverlayColors.Rgba(180, 180, 180, 255)), // Switch
         ("Q", OverlayColors.Rgba(120, 255, 255, 255)),  // Quest
         ("Or", OverlayColors.Rgba(240, 205, 120, 255)), // MapOre (Settlers map ore, not Delve)
+        ("M", OverlayColors.Rgba(255, 170, 70, 255)),   // Mercenary
+        ("Cf", OverlayColors.Rgba(255, 105, 85, 255)),  // Crucible
+        ("Lab", OverlayColors.Rgba(100, 235, 180, 255)),// SyndicateLab
     ];
 
     private static readonly uint BaseOutline = OverlayColors.Rgba(8, 10, 14, 225);
@@ -121,9 +176,9 @@ internal static class MapIcons
     /// <summary>Localized captions shown for each kind, in MapIconKind order; KindKeys stay the persisted setting values.</summary>
     public static readonly string[] KindLabels =
     [
-        "传送点", "检查点", "区域出口", "神龛", "保险箱", "精华", "裂隙", "深渊", "仪式", "先祖秘藏", "永恒军团", "菌潮",
+        "传送点", "检查点", "区域出口", "神龛", "保险箱", "精华", "裂隙", "深渊", "驱灵祭坛", "先祖秘藏", "永恒军团", "菌潮",
         "庄园", "惊悸迷雾", "最后通牒", "夺宝奇兵", "不朽辛迪加", "穿越", "地心探索", "祭坛", "走私者秘藏", "试炼", "开关", "任务",
-        "矿藏",
+        "矿藏", "佣兵", "熔炉", "辛迪加实验室",
     ];
     // OreType* is the five Settlers map-ore outcrops, not Delve. Keep their exact ids out of the Delve bucket;
     // this also stops unrelated future "OreType..." icons being painted as Delve objectives.
@@ -158,7 +213,7 @@ internal static class MapIcons
         ("AfflictionInitiator", MapIconKind.Delirium, "惊悸迷雾"),
         ("DeliriumBoss1", MapIconKind.Delirium, "惊悸迷雾"),
         ("DeliriumBossFinal", MapIconKind.Delirium, "惊悸迷雾"),
-        ("RitualRune", MapIconKind.Ritual, "仪式"),
+        ("RitualRune", MapIconKind.Ritual, "驱灵祭坛"),
         ("ExpeditionDetonator", MapIconKind.Expedition, "先祖秘藏"),
         ("ExpeditionBoss", MapIconKind.Expedition, "先祖秘藏"),
         ("LegionInitiator", MapIconKind.Legion, "永恒军团"),
@@ -180,6 +235,12 @@ internal static class MapIcons
         ("BetrayalSymbolCatarina", MapIconKind.Syndicate, "不朽辛迪加"),
         ("BetrayalSymbolDjinn", MapIconKind.Syndicate, "不朽辛迪加"),
         ("BetrayalSymbolCart", MapIconKind.Syndicate, "不朽辛迪加"),
+        // Actual primary rows verified in game-files metadata; their decorative/reward rows stay out.
+        ("MercenaryEncounter", MapIconKind.Mercenary, "佣兵"),
+        ("CrucibleForge", MapIconKind.Crucible, "熔炉"),
+        // Settlers' Thaumaturgic Dust hourglass reuses MinimapIcons.FaridunHourglass. It is a map resource,
+        // not a Delve vein or one of the five OreType outcrops, so keep the reviewed label on the MapOre bucket.
+        ("FaridunHourglass", MapIconKind.MapOre, "奇术沙漏"),
     ];
 
     /// <summary>Bit per kind from the chosen names; not set means every kind.</summary>
@@ -200,7 +261,8 @@ internal static class MapIcons
     {
         MapIconKind.Abyss or MapIconKind.Breach or MapIconKind.Blight or MapIconKind.Delirium
             or MapIconKind.Expedition or MapIconKind.Legion or MapIconKind.Harvest or MapIconKind.Ultimatum
-            or MapIconKind.Heist or MapIconKind.Syndicate or MapIconKind.Incursion or MapIconKind.Trial => true,
+            or MapIconKind.Heist or MapIconKind.Syndicate or MapIconKind.Incursion or MapIconKind.Trial
+            or MapIconKind.Mercenary or MapIconKind.SyndicateLab => true,
         _ => false,
     };
 
@@ -234,8 +296,10 @@ internal static class MapIcons
     /// keeps life 1 but is no longer targetable; an idle shrine is targetable. Delve veins and Settlers map ores
     /// use the same interaction-target rule; a defeated Syndicate member is no longer alive. A Smuggler's Cache
     /// or strongbox is opened through the entity's Opened flag, also while the game still lists a hidden icon.
-    /// A completed Essence monolith is a dead, non-monster MinimapIcon marker; that death state is its completion
-    /// signal even when a new client has no reveal memory for the icon it hid.
+    /// An Essence monolith is not a monster and is never Alive: while its event is in progress it is Targetable even
+    /// though IsAlive=false and Hp=0. Completion clears Targetable, so judging Essence by death hid every live
+    /// monolith. A Syndicate laboratory also stops being targetable when its event is completed; generic entrances
+    /// keep the Exit kind and are unaffected.
     /// </summary>
     public static bool IsCompletedEntityIcon(MapIconKind kind, bool hasEntity, bool isAlive, bool isTargetable,
         bool isOpened = false)
@@ -243,8 +307,9 @@ internal static class MapIcons
         if (!hasEntity) return false;
         return kind switch
         {
-            MapIconKind.Shrine or MapIconKind.Delve or MapIconKind.MapOre => !isTargetable,
-            MapIconKind.Syndicate or MapIconKind.Essence => !isAlive,
+            MapIconKind.Shrine or MapIconKind.Delve or MapIconKind.MapOre
+                or MapIconKind.Essence or MapIconKind.SyndicateLab => !isTargetable,
+            MapIconKind.Syndicate => !isAlive,
             MapIconKind.Smuggler or MapIconKind.Strongbox => isOpened,
             _ => false,
         };
@@ -272,7 +337,7 @@ internal static class MapIcons
     /// <summary>
     /// The single completion decision shared by the map-icon layer and the target (path) layer. A revealed icon that
     /// the game hides again is finished for every kind. The per-kind entity rules only add fallbacks for icons the
-    /// game leaves visible (Shrine / Delve / MapOre / Syndicate), for a dead Essence marker, and for terminal world
+    /// game leaves visible (Shrine / Delve / MapOre / Syndicate / Essence / SyndicateLab), and for terminal world
     /// state such as the Blight pump Transitionable=4 or an opened cache. Harvest anchors are complete exactly when
     /// no active extractor / SoulTree signal remains: they must then be omitted from BOTH layers (and never renamed
     /// to 区域出口). Return portals are classified as Exit before reaching this decision.
@@ -399,9 +464,42 @@ internal static class MapIcons
         && (nativeDisplayName.Contains("升华试炼", StringComparison.Ordinal)
             || nativeDisplayName.Contains("Trial of Ascendancy", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Applies the display-name context to the reviewed icon label without widening its icon kind.</summary>
-    public static string LabelForIcon(string iconId, MapIconKind kind, string label, string? nativeDisplayName) =>
-        kind == MapIconKind.Exit && IsAscendancyTrialPortal(iconId, nativeDisplayName) ? "升华试炼" : label;
+    /// <summary>
+    /// LocalExile names the map-side Research gate "Syndicate Laboratory"/"辛迪加实验室" but gives it the generic
+    /// Entrance icon and plain AreaTransition metadata. Only that native name is promoted to the laboratory kind;
+    /// other Entrance icons stay generic 区域入口 and keep their old Exit completion behaviour.
+    /// </summary>
+    public static bool IsSyndicateLabEntrance(string iconId, string? nativeDisplayName) =>
+        iconId.Equals("Entrance", StringComparison.OrdinalIgnoreCase)
+        && !string.IsNullOrEmpty(nativeDisplayName)
+        && (nativeDisplayName.Contains("辛迪加实验室", StringComparison.Ordinal)
+            || nativeDisplayName.Contains("Syndicate Laboratory", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Applies native-name context without widening any other icon kind.</summary>
+    public static MapIconKind ResolveContextKind(string iconId, MapIconKind kind, string? nativeDisplayName) =>
+        kind == MapIconKind.Exit && IsSyndicateLabEntrance(iconId, nativeDisplayName)
+            ? MapIconKind.SyndicateLab : kind;
+
+    /// <summary>Applies the display-name context to the reviewed icon label.</summary>
+    public static string LabelForIcon(string iconId, MapIconKind kind, string label, string? nativeDisplayName)
+    {
+        if (IsSyndicateLabEntrance(iconId, nativeDisplayName)) return "辛迪加实验室";
+        if (kind == MapIconKind.Exit && IsAscendancyTrialPortal(iconId, nativeDisplayName)) return "升华试炼";
+        return label;
+    }
+
+    /// <summary>The trial-area completion portal is a visible plain AreaTransition EntrancePortal, unlike the
+    /// entry gate whose metadata is LabyrinthTrialPortal. Requires both the visible icon and raw entity metadata.</summary>
+    public static bool IsTrialReturnCompletionPortal(in MinimapIconInfo icon, string? metadataPath) =>
+        !icon.IsHidden && icon.EntityId != 0
+        && icon.IconId.Equals("EntrancePortal", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(metadataPath, "Metadata/MiscellaneousObjects/AreaTransition", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Coalesces bursty UI-packet invalidations into a bounded full-tree scan cadence. A known large
+    /// overlay still rechecks its marker on every probe, and the slow fallback still covers missing events.</summary>
+    public static bool ShouldScanNativeUiTree(bool invalidated, bool largeOverlayActive, bool fallbackDue,
+        long sinceLastScanMs, long minEventIntervalMs) =>
+        largeOverlayActive || fallbackDue || (invalidated && sinceLastScanMs >= minEventIntervalMs);
 
     public static bool TryClassify(string iconId, out MapIconKind kind, out string label)
     {

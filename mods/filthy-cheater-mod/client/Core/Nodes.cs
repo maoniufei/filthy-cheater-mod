@@ -143,6 +143,11 @@ public sealed class ChoicesNode(params string[] values) : ValueNode<uint>((uint)
 {
     /// <summary>Chinese names shown next to each checkbox; Values stay the stable identifiers that are saved.</summary>
     public string[]? DisplayNames { get; set; }
+    /// <summary>For an appended-choice migration: when a legacy file has no saved schema marker, choices at and after
+    /// this index default on (the old build could not have turned them off). New saves include the marker, so an
+    /// explicit later choice to disable them survives reloads.</summary>
+    public int LegacyValueCount { get; set; } = -1;
+    public string? SavedSchemaMarker { get; set; }
 
     public bool this[int index] => (Value & (1u << index)) != 0;
 
@@ -160,7 +165,12 @@ public sealed class ChoicesNode(params string[] values) : ValueNode<uint>((uint)
         ui.EndCollapsingHeader();
     }
 
-    protected internal override JsonNode Save() => new JsonArray([.. values.Where((_, i) => this[i]).Select(v => (JsonNode?)v)]);
+    protected internal override JsonNode Save()
+    {
+        JsonArray saved = [.. values.Where((_, i) => this[i]).Select(v => (JsonNode?)v)];
+        if (!string.IsNullOrEmpty(SavedSchemaMarker)) saved.Add((JsonNode?)SavedSchemaMarker);
+        return saved;
+    }
 
     protected internal override void Load(JsonElement json)
     {
@@ -171,10 +181,12 @@ public sealed class ChoicesNode(params string[] values) : ValueNode<uint>((uint)
             _ => null,
         };
         if (names is null) return;
+        bool migrated = !string.IsNullOrEmpty(SavedSchemaMarker) && !names.Contains(SavedSchemaMarker, StringComparer.Ordinal);
         uint mask = 0;
         for (int i = 0; i < values.Length; i++)
         {
-            if (names.Contains(values[i], StringComparer.OrdinalIgnoreCase)) mask |= 1u << i;
+            if (names.Contains(values[i], StringComparer.OrdinalIgnoreCase)
+                || (migrated && LegacyValueCount >= 0 && i >= LegacyValueCount)) mask |= 1u << i;
         }
         Value = mask;
     }
