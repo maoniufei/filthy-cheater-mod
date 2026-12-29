@@ -24,9 +24,10 @@ Check(MapIcons.TryClassify("SumgglersCache", out var k2, out _) && k2 == MapIcon
 Check(MapIcons.TryClassify("ChayulaFortSpawnerActive", out var fortressKind, out var fortressLabel)
     && fortressKind == MapIconKind.Breach && fortressLabel == "裂隙巢穴堡垒",
     "the active Hive Fortress core keeps its existing Breach style and is labelled 裂隙巢穴堡垒");
-Check(new[] { "ChayulaFortSpawnerInactive", "ChayulaTree", "ChayulaLocker", "ChayulaBeanstalk", "ChayulaHiveBlockage", "ChayulaFortSpawnerActiveExtra" }
-    .All(id => !MapIcons.TryClassify(id, out _, out _)),
-    "inactive, hub, decorative and near-miss Chayula rows are not relabelled");
+Check(MapIcons.IsLabelOnlyHiveFortressMarker("ChayulaFortSpawnerActive")
+    && new[] { "ChayulaFortSpawnerInactive", "ChayulaTree", "ChayulaLocker", "ChayulaBeanstalk", "ChayulaHiveBlockage", "ChayulaFortSpawnerActiveExtra" }
+        .All(id => !MapIcons.IsLabelOnlyHiveFortressMarker(id) && !MapIcons.TryClassify(id, out _, out _)),
+    "only the active fortress row is label-only; inactive, hub, decorative and near-miss Chayula rows are not relabelled");
 Check(MapIcons.TryClassify("HarvestPortal", out var harvestPortalKind, out var harvestPortalLabel)
     && harvestPortalKind == MapIconKind.Harvest && harvestPortalLabel == "古灵庄园"
     && MapIcons.TryClassify("HarvestOshabiBoss", out var harvestBossKind, out var harvestBossLabel)

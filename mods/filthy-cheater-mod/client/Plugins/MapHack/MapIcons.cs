@@ -638,6 +638,13 @@ internal static class MapIcons
         long sinceLastScanMs, long minEventIntervalMs) =>
         fallbackDue || (!knownPopupActive && invalidated && sinceLastScanMs >= minEventIntervalMs);
 
+    public const string LabelOnlyHiveFortressIconId = "ChayulaFortSpawnerActive";
+
+    /// <summary>The active Hive Fortress core is a label-only row: it must not enter the trace-target layer or consume
+    /// the shared Breach single-event slot (other Breach markers keep their original behavior).</summary>
+    public static bool IsLabelOnlyHiveFortressMarker(string? iconId) =>
+        string.Equals(iconId, LabelOnlyHiveFortressIconId, StringComparison.OrdinalIgnoreCase);
+
     public static bool TryClassify(string iconId, out MapIconKind kind, out string label)
     {
         // "Some monster is here" markers are shared by many mechanics (BlightMonster is also baked into every

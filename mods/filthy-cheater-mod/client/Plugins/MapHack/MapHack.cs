@@ -2606,10 +2606,13 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 MinimapIconInfo icon = icons[i];
                 if (!MapIcons.ShouldDraw(icon, includeHidden, _revealedIconIds)) continue;
                 if (!MapIcons.TryClassify(icon.IconId, out MapIconKind kind, out string label)) continue;
+                // The Hive Fortress label is additive only: it neither takes nor is suppressed by the single Breach
+                // event slot, so adding it cannot hide an existing Breach label or be hidden by one.
+                bool labelOnlyHiveFortress = MapIcons.IsLabelOnlyHiveFortressMarker(icon.IconId);
                 // Hundreds of active Abyss cracks share one single-event objective. Only the first live one can be
                 // drawn; later duplicates must not each pay GetEntityExtra/GetEntity completion lookups. Harvest is
                 // intentionally excluded because its native name decides between Harvest / ordinary Exit / omitted.
-                if (MapIcons.IsStableSingleEventMarker(kind))
+                if (!labelOnlyHiveFortress && MapIcons.IsStableSingleEventMarker(kind))
                 {
                     if ((mask & (1u << (int)kind)) == 0) continue;
                     if (MapIcons.HasTakenEventSlot(seenEventKinds, kind)) continue;
@@ -2651,7 +2654,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 else if (kind == MapIconKind.Harvest && rawKind == MapIconKind.Exit) label = "古灵庄园";
                 if (IsFinishedIcon(icon, kind, hasHarvestActivity)) continue;
                 if ((mask & (1u << (int)kind)) == 0) continue;
-                if (!MapIcons.TryTakeEventSlot(ref seenEventKinds, kind)) continue;
+                if (!labelOnlyHiveFortress && !MapIcons.TryTakeEventSlot(ref seenEventKinds, kind)) continue;
                 if (kind == MapIconKind.Strongbox)
                 {
                     string specific = ResolveDisplayName(icon.EntityId, label);
@@ -3149,6 +3152,13 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
 
         private static bool TryClassifyMinimapIcon(string iconId, out MapTargetKind kind, out string label)
         {
+            // Label-only rows stay out of navigation targets and trace paths; the target layer keeps its old result.
+            if (MapIcons.IsLabelOnlyHiveFortressMarker(iconId))
+            {
+                kind = default;
+                label = string.Empty;
+                return false;
+            }
             // Waypoints & Checkpoints (yellow).
             if (iconId.Contains("Waypoint", StringComparison.OrdinalIgnoreCase))
             {
