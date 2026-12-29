@@ -21,6 +21,12 @@ Check(AutoKeys.Seconds("4") == 4000 && AutoKeys.Seconds("0.5") == 500 && AutoKey
 Check(Enumerable.Range(0, 256).All(vk => vk == 0 || Keys.Parse(Keys.Name((ushort)vk)) == vk), "every key name reads back");
 Check(MapIcons.TryClassify("StrongboxHeist", out var k1, out _) && k1 == MapIconKind.Strongbox, "strongbox before heist");
 Check(MapIcons.TryClassify("SumgglersCache", out var k2, out _) && k2 == MapIconKind.Smuggler, "GGG's typo still a smuggler cache");
+Check(MapIcons.TryClassify("ChayulaFortSpawnerActive", out var fortressKind, out var fortressLabel)
+    && fortressKind == MapIconKind.Breach && fortressLabel == "裂隙巢穴堡垒",
+    "the active Hive Fortress core keeps its existing Breach style and is labelled 裂隙巢穴堡垒");
+Check(new[] { "ChayulaFortSpawnerInactive", "ChayulaTree", "ChayulaLocker", "ChayulaBeanstalk", "ChayulaHiveBlockage", "ChayulaFortSpawnerActiveExtra" }
+    .All(id => !MapIcons.TryClassify(id, out _, out _)),
+    "inactive, hub, decorative and near-miss Chayula rows are not relabelled");
 Check(MapIcons.TryClassify("HarvestPortal", out var harvestPortalKind, out var harvestPortalLabel)
     && harvestPortalKind == MapIconKind.Harvest && harvestPortalLabel == "古灵庄园"
     && MapIcons.TryClassify("HarvestOshabiBoss", out var harvestBossKind, out var harvestBossLabel)

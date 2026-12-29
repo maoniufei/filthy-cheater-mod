@@ -313,6 +313,9 @@ internal static class MapIcons
         ("HarvestOshabiBoss", MapIconKind.Harvest, "古灵庄园"),
         ("Essence", MapIconKind.Essence, "精华"),
         ("Breach", MapIconKind.Breach, "裂隙"),
+        // Hive Fortress core (BrequelStabiliserFortress, one per Fortress) carries this active native row.
+        // Label only that active row with the existing Breach kind/style; Inactive and other Chayula* rows stay untouched.
+        ("ChayulaFortSpawnerActive", MapIconKind.Breach, "裂隙巢穴堡垒"),
         ("Abyss", MapIconKind.Abyss, "深渊"),
         ("UltimatumAltar", MapIconKind.Ultimatum, "最后通牒"),
         // IncursionPortalBase.ot (Alva's IncursionPortal1/2) uses the IncursionCraftingBench icon row.
