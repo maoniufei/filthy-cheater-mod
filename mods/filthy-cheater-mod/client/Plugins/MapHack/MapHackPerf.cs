@@ -43,6 +43,10 @@ internal enum MapHackPerfStage
     // while these two make the native Targetable and Opened passes individually visible in the slow-frame INFO.
     DoorHintsTargetable,
     DoorHintsOpened,
+    // Loot refresh sub-steps: the native visible-world-item query versus per-item filter evaluation. The parent
+    // Loot sample still covers the complete refresh. Appending keeps every earlier stage's numeric value stable.
+    LootQuery,
+    LootFilter,
     Count,
 }
 

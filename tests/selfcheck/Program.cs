@@ -436,11 +436,15 @@ MapHackPerf.RecordMs(MapHackPerfStage.MinimapIcons, 23.5);
 MapHackPerf.RecordMs(MapHackPerfStage.Icons, 41.25);
 MapHackPerf.RecordMs(MapHackPerfStage.DoorHintsTargetable, 33.75);
 MapHackPerf.RecordMs(MapHackPerfStage.DoorHintsOpened, 35.5);
+MapHackPerf.RecordMs(MapHackPerfStage.LootQuery, 27.125);
+MapHackPerf.RecordMs(MapHackPerfStage.LootFilter, 3.5);
 string stageBreakdown = MapHackPerf.FormatLastFrameStages();
 Check(stageBreakdown.Contains("MinimapIcons=23.5", StringComparison.Ordinal)
     && stageBreakdown.Contains("Icons=41.25", StringComparison.Ordinal)
     && stageBreakdown.Contains("DoorHintsTargetable=33.75", StringComparison.Ordinal)
     && stageBreakdown.Contains("DoorHintsOpened=35.5", StringComparison.Ordinal)
+    && stageBreakdown.Contains("LootQuery=27.125", StringComparison.Ordinal)
+    && stageBreakdown.Contains("LootFilter=3.5", StringComparison.Ordinal)
     && !stageBreakdown.Contains("Targets", StringComparison.Ordinal),
     "slow-frame stage breakdown lists render-thread samples for the completed frame only");
 MapHackPerf.Reset();

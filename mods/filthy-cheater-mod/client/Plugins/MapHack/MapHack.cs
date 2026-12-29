@@ -200,7 +200,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // Door hints need two native queries (Targetable and Opened are separate RequiredKind flags). Each query
         // gets its own render callback so a dense map cannot stack both into one watchdog frame. Slow refreshes back
         // off up to the existing empty-list cap; the next forced rebuild can reuse a result just completed for it.
-        private const long MaxDoorHintRefreshIntervalMs = 30000;
+        private const long MaxDoorHintRefreshIntervalMs = 60000;
         private const long DoorHintRecentCompletionMs = 500;
         // Paths are recomputed when the player moved, the targets changed, or as a slow fallback; never while standing still.
         private const long PathRefreshIntervalMs = 3000;
@@ -214,10 +214,18 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         // (each slow sample at an already backed-off interval doubles it); the layers keep refreshing and drawing.
         private const long MaxMobRefreshIntervalMs = 15000;
         private const long MaxTargetRefreshIntervalMs = 30000;
-        private const long MaxLootRefreshIntervalMs = 15000;
+        private const long MaxLootRefreshIntervalMs = 60000;
         private const long MaxIconRefreshIntervalMs = 15000;
         private const double SlowRefreshThresholdMs = 8.0;
         private const double SlowRefreshBackoffFactor = 32.0;
+        // Optional native enrichment queries (strongbox discovery, red-star loot, door hints) were measured at
+        // 75-236 ms in a Breach Hive fight. Once one is slow, a stronger persistent-query backoff keeps it from
+        // replaying every few seconds; ordinary sub-8 ms refreshes keep their original cadence.
+        private const double PersistentNativeQueryBackoffFactor = SlowRefreshBackoffFactor * 8.0;
+        // Naming strongboxes needs an unfiltered Chest world query. It is optional enrichment layered on the native
+        // icon list, so it gets its own calmer cadence and must not slow down the normal minimap-icon refresh.
+        private const long StrongboxRefreshIntervalMs = 3000;
+        private const long MaxStrongboxRefreshIntervalMs = 60000;
         // After a slow call keep the longer interval for this long; recovery then shaves only 1/8 of the
         // excess per fast call. Halving the excess on every cheap sample made the cadence alternate between
         // the base interval and the backed-off value, which was itself a recurring CPU spike.
@@ -377,6 +385,10 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private long _targetBackoffUntilMs;
         private long _lootBackoffUntilMs;
         private long _iconBackoffUntilMs;
+        private long _strongboxRefreshIntervalMs = StrongboxRefreshIntervalMs;
+        private long _strongboxBackoffUntilMs;
+        private long _nextStrongboxQueryMs;
+        private MapIcon[] _namedStrongboxIcons = [];
         private long _terrainResetDueMs;
         private float _moveAnchorGx = float.NaN;
         private float _moveAnchorGy = float.NaN;
@@ -1068,6 +1080,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             if (revealArea is { AreaId: { Length: > 0 } areaId })
                 _revealedIconIds = _revealedIconMemory.ForArea(areaId + "|" + revealArea.AreaSeed);
             _strongboxCache.Clear();
+            _namedStrongboxIcons = [];
+            _nextStrongboxQueryMs = 0;
             _atlasDetector.Forget();
             _lastIconRefreshMs = 0;
             _lastIconLifecycleMs = 0;
@@ -1154,6 +1168,10 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 _lastIconLifecycleMs = 0;
                     _iconRefreshIntervalMs = IconRefreshIntervalMs;
                     _iconBackoffUntilMs = 0;
+                    _strongboxRefreshIntervalMs = StrongboxRefreshIntervalMs;
+                    _strongboxBackoffUntilMs = 0;
+                    _nextStrongboxQueryMs = 0;
+                    _namedStrongboxIcons = [];
                 }
                 if (prev.MaxTargets != next.MaxTargets) _lastTargetRefreshMs = 0;
                 if (prev.MobMinRarity != next.MobMinRarity || prev.MobPacks != next.MobPacks || prev.MobDisplay != next.MobDisplay)
@@ -1350,7 +1368,10 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                             && _trialPortalMemory.NoteTrialReturnPortal(true)) trialCompleted = true;
                     }
                 }
-                if (visibilityChanged) _lastIconRefreshMs = 0;
+                // A backoff hold protects the render thread from repeatedly paying a measured slow refresh.
+                // Heartbeat/edge dirty flags may still pull a normal refresh forward when no hold is active. The
+                // regular adaptive cadence below continues to run during a hold, so icons never stop refreshing.
+                if (visibilityChanged && now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                 if (_syndicateLabMemory.HasPending)
                 {
                     try
@@ -1370,7 +1391,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                         }
                         if (_syndicateLabMemory.ObserveCompletion(labReturnPortal))
                         {
-                            _lastIconRefreshMs = 0;
+                            if (now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                             _lastTargetRefreshMs = 0;
                         }
                     }
@@ -1394,7 +1415,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                             if (MapIcons.IsOpenedVaalVessel(vessels[i])) { vesselOpened = true; break; }
                         if (_vaalSideAreaMemory.ObserveCompletion(vesselOpened))
                         {
-                            _lastIconRefreshMs = 0;
+                            if (now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                             _lastTargetRefreshMs = 0;
                         }
                     }
@@ -1421,17 +1442,19 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                         }
                     }
                 }
-                if (drawnMonsterDied) _lastIconRefreshMs = 0;
+                // In Breach fights a drawn monster dies almost every heartbeat. Resetting the due time unconditionally
+                // bypassed the adaptive interval and re-ran the full icon refresh (and its Chest query) every ~2 s.
+                if (drawnMonsterDied && now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                 if (trialCompleted)
                 {
-                    _lastIconRefreshMs = 0;
+                    if (now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                     _lastTargetRefreshMs = 0;
                 }
                 bool harvestActivity = HasVisibleHarvestActivity(live);
                 if (harvestActivity != _lastHarvestActivity)
                 {
                     _lastHarvestActivity = harvestActivity;
-                    _lastIconRefreshMs = 0;
+                    if (now >= _iconBackoffUntilMs) _lastIconRefreshMs = 0;
                     _lastTargetRefreshMs = 0;
                 }
             }
@@ -1561,7 +1584,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 RefreshRedStarLoot(playerGx, playerGy, playerWz, now);
                 MapHackPerf.Record(MapHackPerfStage.Loot, lootTs);
                 AdaptRefreshInterval(ref _lootRefreshIntervalMs, LootRefreshIntervalMs, MaxLootRefreshIntervalMs,
-                    Stopwatch.GetElapsedTime(lootTs).TotalMilliseconds, ref _lootBackoffUntilMs, now, moving);
+                    Stopwatch.GetElapsedTime(lootTs).TotalMilliseconds, ref _lootBackoffUntilMs, now, moving,
+                    PersistentNativeQueryBackoffFactor);
             }
             else if (picked == 5)
             {
@@ -1580,10 +1604,13 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             {
                 _lastIconRefreshMs = now;
                 long iconTs = Stopwatch.GetTimestamp();
-                RefreshIcons(s.HiddenIcons, s.IconMask, playerWz);
+                double strongboxSupplementMs = RefreshIcons(s.HiddenIcons, s.IconMask, playerWz);
+                double iconElapsedMs = Stopwatch.GetElapsedTime(iconTs).TotalMilliseconds;
                 MapHackPerf.Record(MapHackPerfStage.Icons, iconTs);
+                // Optional strongbox naming has its own hold. Do not let its isolated cost push the core minimap
+                // icon layer's cadence to 15 s: when no strongbox scan ran, strongboxSupplementMs is zero.
                 AdaptRefreshInterval(ref _iconRefreshIntervalMs, IconRefreshIntervalMs, MaxIconRefreshIntervalMs,
-                    Stopwatch.GetElapsedTime(iconTs).TotalMilliseconds, ref _iconBackoffUntilMs, now, moving);
+                    Math.Max(0.0, iconElapsedMs - strongboxSupplementMs), ref _iconBackoffUntilMs, now, moving);
             }
 
             // Probe Tab Large Map open state every 200 ms.
@@ -1759,6 +1786,10 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _lootBackoffUntilMs = 0;
             _iconBackoffUntilMs = 0;
             _doorHintBackoffUntilMs = 0;
+            _strongboxRefreshIntervalMs = StrongboxRefreshIntervalMs;
+            _strongboxBackoffUntilMs = 0;
+            _nextStrongboxQueryMs = 0;
+            _namedStrongboxIcons = [];
             // A master-switch toggle can happen between the two staged queries. Never resume a partial hint scan
             // after the feature was disabled/re-enabled; the next terrain build will request a fresh one.
             _doorHintRefreshInProgress = false;
@@ -2250,7 +2281,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
 
             AdaptRefreshInterval(ref _doorHintRefreshIntervalMs, DoorHintRefreshIntervalMs,
                 MaxDoorHintRefreshIntervalMs, _doorHintRefreshWorkMs, ref _doorHintBackoffUntilMs, now,
-                moving: false, backoffFactor: SlowRefreshBackoffFactor * 2.0);
+                moving: false, backoffFactor: PersistentNativeQueryBackoffFactor);
             _nextDoorHintRefreshMs = now + (_doorHintScratchFound.Count == 0
                 ? DoorHintEmptyRefreshIntervalMs : _doorHintRefreshIntervalMs);
             _lastDoorHintCompletedMs = now;
@@ -2286,7 +2317,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _doorHintRefreshInProgress = false;
             AdaptRefreshInterval(ref _doorHintRefreshIntervalMs, DoorHintRefreshIntervalMs,
                 MaxDoorHintRefreshIntervalMs, _doorHintRefreshWorkMs, ref _doorHintBackoffUntilMs, now,
-                moving: false, backoffFactor: SlowRefreshBackoffFactor * 2.0);
+                moving: false, backoffFactor: PersistentNativeQueryBackoffFactor);
             _nextDoorHintRefreshMs = now + _doorHintRefreshIntervalMs;
             _lastDoorHintCompletedMs = now;
             MapHackPerf.RecordMs(MapHackPerfStage.DoorHints, _doorHintRefreshWorkMs);
@@ -2561,7 +2592,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             return true;
         }
 
-        private void RefreshIcons(bool includeHidden, uint mask, float playerWz)
+        // Returns the time spent on the optional strongbox supplement so the caller can exclude it from the core
+        // icon layer's own adaptive cadence.
+        private double RefreshIcons(bool includeHidden, uint mask, float playerWz)
         {
             var found = new List<MapIcon>(64);
             IReadOnlyList<MinimapIconInfo> icons = GetMinimapIconsCached();
@@ -2639,49 +2672,74 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             {
                 _lastMapIconCount = found.Count;
                 _icons = [.. found];
-                return;
+                return 0.0;
             }
 
             // Strongboxes among the chests the client knows (named: "Arcanist's Strongbox"); opened ones drop out.
-            long chestQueryTs = Stopwatch.GetTimestamp();
-            IReadOnlyList<WorldEntitySnapshot> chests = _context.Game.World.GetEntities(new WorldEntityQuery(
-                RequiredKind: WorldEntityKind.Chest, ExcludedKind: WorldEntityKind.ClientOnly));
-            MapHackPerf.Record(MapHackPerfStage.IconChestQuery, chestQueryTs);
-            for (int i = 0; i < chests.Count; i++)
+            // This unfiltered Chest query cost 76-150 ms during the Breach Hive fight. It is optional enrichment:
+            // run it on its own slower adaptive cadence and reuse the last named result between scans. The core
+            // icon list above keeps refreshing normally even while this heavier supplement is backed off.
+            long now = Environment.TickCount64;
+            double strongboxSupplementMs = 0;
+            if (now >= _nextStrongboxQueryMs)
             {
-                WorldEntitySnapshot c = chests[i];
-                if (!_strongboxCache.TryGetValue(c.EntityId, out string? name))
+                long supplementTs = Stopwatch.GetTimestamp();
+                long chestQueryTs = Stopwatch.GetTimestamp();
+                IReadOnlyList<WorldEntitySnapshot> chests = _context.Game.World.GetEntities(new WorldEntityQuery(
+                    RequiredKind: WorldEntityKind.Chest, ExcludedKind: WorldEntityKind.ClientOnly));
+                MapHackPerf.Record(MapHackPerfStage.IconChestQuery, chestQueryTs);
+                var namedBoxes = new List<MapIcon>();
+                for (int i = 0; i < chests.Count; i++)
                 {
-                    long chestNameTs = Stopwatch.GetTimestamp();
-                    WorldEntityExtraInfo? extra = _context.Game.World.GetEntityExtra(c.EntityId);
-                    MapHackPerf.Record(MapHackPerfStage.IconChestName, chestNameTs);
-                    string displayName = extra?.DisplayName?.Trim() ?? string.Empty;
-                    bool localizedName = false;
-                    foreach (char ch in displayName) if (ch >= '\u2e80') { localizedName = true; break; }
-                    name = extra is { IsStrongbox: true, IsDestroyed: false }
-                        ? (localizedName ? displayName : "保险箱")
-                        : null;
-                    // Only "not a strongbox" is final; an unopened one is asked again so it drops out once opened.
-                    if (name is null) _strongboxCache[c.EntityId] = null;
+                    WorldEntitySnapshot c = chests[i];
+                    if (!_strongboxCache.TryGetValue(c.EntityId, out string? name))
+                    {
+                        long chestNameTs = Stopwatch.GetTimestamp();
+                        WorldEntityExtraInfo? extra = _context.Game.World.GetEntityExtra(c.EntityId);
+                        MapHackPerf.Record(MapHackPerfStage.IconChestName, chestNameTs);
+                        string displayName = extra?.DisplayName?.Trim() ?? string.Empty;
+                        bool localizedName = false;
+                        foreach (char ch in displayName) if (ch >= '\u2e80') { localizedName = true; break; }
+                        name = extra is { IsStrongbox: true, IsDestroyed: false }
+                            ? (localizedName ? displayName : "保险箱")
+                            : null;
+                        // Only "not a strongbox" is final; an unopened one is asked again so it drops out once opened.
+                        if (name is null) _strongboxCache[c.EntityId] = null;
+                    }
+                    if (name is null) continue;
+                    float wx = c.Position.X != 0f ? c.Position.X : c.GridX * MapHackPath.GridToWorld;
+                    float wy = c.Position.Y != 0f ? c.Position.Y : c.GridY * MapHackPath.GridToWorld;
+                    namedBoxes.Add(new MapIcon(MapIconKind.Strongbox, name, c.GridX, c.GridY, wx, wy,
+                        c.Position.Z != 0f ? c.Position.Z : SampleHeight(c.GridX, c.GridY, playerWz), c.EntityId));
                 }
-                if (name is null) continue;
-                float wx = c.Position.X != 0f ? c.Position.X : c.GridX * MapHackPath.GridToWorld;
-                float wy = c.Position.Y != 0f ? c.Position.Y : c.GridY * MapHackPath.GridToWorld;
+                if (_strongboxCache.Count > 4096) _strongboxCache.Clear();
+                _namedStrongboxIcons = [.. namedBoxes];
+                strongboxSupplementMs = Stopwatch.GetElapsedTime(supplementTs).TotalMilliseconds;
+                AdaptRefreshInterval(ref _strongboxRefreshIntervalMs, StrongboxRefreshIntervalMs,
+                    MaxStrongboxRefreshIntervalMs, strongboxSupplementMs, ref _strongboxBackoffUntilMs, now,
+                    moving: false, backoffFactor: PersistentNativeQueryBackoffFactor);
+                _nextStrongboxQueryMs = now + _strongboxRefreshIntervalMs;
+            }
+            // Between scans reuse the named boxes last returned for THIS area. A strongbox opened in that window
+            // may keep its label until the next scan (up to the adaptive cap); native icons and core map labels are
+            // never delayed by this optional supplement.
+            for (int i = 0; i < _namedStrongboxIcons.Length; i++)
+            {
+                MapIcon box = _namedStrongboxIcons[i];
                 // The game gives the same chest both a generic "Strongbox" minimap icon and our named chest icon.
                 // Prefer the named label in place of the generic one (same entity id, even if their cells differ).
                 int existing = -1;
                 for (int j = 0; j < found.Count; j++)
                 {
-                    if (found[j].Kind == MapIconKind.Strongbox && found[j].EntityId == c.EntityId) { existing = j; break; }
+                    if (found[j].Kind == MapIconKind.Strongbox && found[j].EntityId == box.EntityId) { existing = j; break; }
                 }
-                if (existing >= 0) found[existing] = found[existing] with { Label = name };
-                else MapIcons.AddDeduped(found, new MapIcon(MapIconKind.Strongbox, name, c.GridX, c.GridY, wx, wy,
-                    c.Position.Z != 0f ? c.Position.Z : SampleHeight(c.GridX, c.GridY, playerWz), c.EntityId));
+                if (existing >= 0) found[existing] = found[existing] with { Label = box.Label };
+                else MapIcons.AddDeduped(found, box);
             }
-            if (_strongboxCache.Count > 4096) _strongboxCache.Clear();
             DropGenericStrongboxesWithNamedNeighbor(found);
             _lastMapIconCount = found.Count;
             _icons = [.. found];
+            return strongboxSupplementMs;
         }
 
         private bool IsFinishedIcon(in MinimapIconInfo icon, MapIconKind kind, bool harvestActivity = true)
@@ -2866,10 +2924,12 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             IItemFilterService filter = _context.Game.ItemFilter;
             // The same set as filter.GetVisibleGroundItems(), but with an explicit MaxResults: the SDK otherwise
             // starts with a 256-entry native buffer and repeats the whole native call when more items are visible.
+            long lootQueryTs = Stopwatch.GetTimestamp();
             IReadOnlyList<WorldEntitySnapshot> items = _context.Game.World.GetEntities(new WorldEntityQuery(
                 RequiredKind: WorldEntityKind.WorldItem,
                 FilterVisibleOnly: true,
                 MaxResults: LootQueryMaxResults));
+            MapHackPerf.RecordMs(MapHackPerfStage.LootQuery, Stopwatch.GetElapsedTime(lootQueryTs).TotalMilliseconds);
             if (items.Count == 0)
             {
                 _loot = [];
@@ -2888,12 +2948,15 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             }
 
             var found = new List<MapTarget>();
+            double lootFilterMs = 0;
             for (int i = 0; i < items.Count; i++)
             {
                 WorldEntitySnapshot it = items[i];
                 if (!_redStarCache.TryGetValue(it.EntityId, out bool star))
                 {
+                    long filterTs = Stopwatch.GetTimestamp();
                     ItemFilterResult r = filter.GetWorldItemResult(it.EntityId);
+                    lootFilterMs += Stopwatch.GetElapsedTime(filterTs).TotalMilliseconds;
                     if (!r.Evaluated) continue; // label style not ready yet: ask again next refresh
                     star = r.MinimapIconShape >= 0 && Array.IndexOf(_redStarCodes, r.MinimapIconShape) >= 0;
                     _redStarCache[it.EntityId] = star;
@@ -2910,6 +2973,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     : info.StackSize > 1 ? $"{info.StackSize}x {info.BaseName}" : info.BaseName;
                 found.Add(new MapTarget(MapTargetKind.Loot, label, gx, gy, wx, wy, wz));
             }
+            MapHackPerf.RecordMs(MapHackPerfStage.LootFilter, lootFilterMs);
 
             found.Sort((a, b) =>
             {
