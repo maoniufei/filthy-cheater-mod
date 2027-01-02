@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using LocalExile.Client.Sdk.Engine;
 
 namespace FilthyCheater.Client;
@@ -313,8 +314,10 @@ internal static class MapIcons
         ("HarvestOshabiBoss", MapIconKind.Harvest, "古灵庄园"),
         ("Essence", MapIconKind.Essence, "精华"),
         ("Breach", MapIconKind.Breach, "裂隙"),
-        // Hive Fortress core (BrequelStabiliserFortress, one per Fortress) carries this active native row.
-        // Label only that active row with the existing Breach kind/style; Inactive and other Chayula* rows stay untouched.
+        // Native BrequelSpawnerCover switches from ChayulaFortSpawnerInactive to ChayulaFortSpawnerActive when destroyed.
+        // A Hive has several covers, and completed Hives leave these native rows visible. The label is therefore
+        // one-per-live-Hive only (see ShouldAcceptHiveSpawnerLabel), not one label per native row; Inactive and the
+        // other Chayula* decoration/hub rows remain unlabelled and Fortress core continues to use its own Breach row.
         ("ChayulaFortSpawnerActive", MapIconKind.Breach, "裂隙巢穴堡垒"),
         ("Abyss", MapIconKind.Abyss, "深渊"),
         ("UltimatumAltar", MapIconKind.Ultimatum, "最后通牒"),
@@ -638,12 +641,48 @@ internal static class MapIcons
         long sinceLastScanMs, long minEventIntervalMs) =>
         fallbackDue || (!knownPopupActive && invalidated && sinceLastScanMs >= minEventIntervalMs);
 
-    public const string LabelOnlyHiveFortressIconId = "ChayulaFortSpawnerActive";
+    public const string HiveSpawnerLabelIconId = "ChayulaFortSpawnerActive";
+    public const byte EstablishedHiveRulesetId = 0xA5;
 
-    /// <summary>The active Hive Fortress core is a label-only row: it must not enter the trace-target layer or consume
-    /// the shared Breach single-event slot (other Breach markers keep their original behavior).</summary>
-    public static bool IsLabelOnlyHiveFortressMarker(string? iconId) =>
-        string.Equals(iconId, LabelOnlyHiveFortressIconId, StringComparison.OrdinalIgnoreCase);
+    /// <summary>The native active BrequelSpawnerCover row is label-only: it must not enter the trace-target layer or
+    /// consume the shared Breach single-event slot. Several covers can carry this row, so the caller also applies the
+    /// dedicated one-label-per-live-Hive gate below (other Breach markers keep their original behavior).</summary>
+    public static bool IsLabelOnlyHiveSpawnerMarker(string? iconId) =>
+        string.Equals(iconId, HiveSpawnerLabelIconId, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Native Rulesets#165 EstablishedBrequelEncounterRules: 0 idle, 1 defense, 2 Hive success transition /
+    /// Fortress escape, 3 succeeded, 4 silent end, 5 failed. For the regular Hive's spawner-cover labels only idle (the
+    /// player can break covers while preparing) and active defense are live. State 2 is already Hive success, and
+    /// terminal rows retain their native purple markers after completion, so MapHack must stop drawing its labels.</summary>
+    public static bool IsHiveSpawnerLabelAvailable(int rulesetState) => rulesetState <= 1;
+
+    /// <summary>At most one visible spawner-cover label per refresh while the Hive is live. The caller sets its
+    /// alreadyAccepted flag only after the chosen icon is actually added to its drawn list.</summary>
+    public static bool ShouldAcceptHiveSpawnerLabel(int rulesetState, bool alreadyAccepted) =>
+        !alreadyAccepted && IsHiveSpawnerLabelAvailable(rulesetState);
+
+    /// <summary>Reads the state from the S→C ruleset #165 sub-opcode 0 (binary-verified reader): state u32 LE, arena X i32,
+    /// arena Y i32, isSkyFortress u8. SDK observer payloads may expose only the 13-byte value, the 14-byte sub-opcode
+    /// body, or the framed row (id A5, header 0E 00, then the 13-byte value). A raw S→C copy may also prepend the
+    /// little-endian opcode C9 02. Other #165 sub-opcodes (wave/health/overlay) are deliberately ignored.</summary>
+    public static bool TryReadEstablishedHiveState(ReadOnlySpan<byte> payload, out int state)
+    {
+        state = -1;
+        ReadOnlySpan<byte> value = payload;
+        if (value.Length == 18 && value[0] == 0xC9 && value[1] == 0x02) value = value.Slice(2);
+        if (value.Length == 16 && value[0] == EstablishedHiveRulesetId && value[1] == 0x0E && value[2] == 0x00)
+            value = value.Slice(3);
+        else if (value.Length == 14)
+        {
+            if (value[0] != 0) return false;
+            value = value.Slice(1);
+        }
+        if (value.Length != 13 || value[12] > 1) return false;
+        uint raw = BinaryPrimitives.ReadUInt32LittleEndian(value);
+        if (raw > 5) return false;
+        state = (int)raw;
+        return true;
+    }
 
     public static bool TryClassify(string iconId, out MapIconKind kind, out string label)
     {

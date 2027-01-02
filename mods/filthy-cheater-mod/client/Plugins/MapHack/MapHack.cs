@@ -468,6 +468,10 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private readonly VaalSideAreaMemory _vaalSideAreaMemory = new();
         private string _areaInstanceKey = string.Empty;
         private HashSet<uint> _revealedIconIds = [];
+        // Native Rulesets#165 state for the Hive spawner-cover label. Packet thread writes; render thread reads.
+        // -1 means no state packet seen yet (or new area): active native rows are still allowed until a terminal state.
+        private int _hiveEncounterState = -1;
+        private int _lastHiveEncounterState = -1;
         private long _lastIconRefreshMs;
         private long _lastIconLifecycleMs;
         // Last heartbeat's Harvest activity. Its true->false edge (or the first no-Harvest sample after entering an
@@ -523,6 +527,9 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             // Server-opened native windows (the Incursion temple plan is 0x7b kind 0x18) are not GamePanels; flag
             // the next render probe so the UI tree is only walked when the window set can actually have changed.
             _disposables.Add(_context.Game.PacketObserver.ObserveServerPackets(0x7b, OnNativeUiPacket));
+            // Read-only stock ruleset stream: tells apart live/idle Hive rows from rows the native object leaves visible
+            // after success/failure. It does not send, register or alter any packet/ruleset; MapHack only caches state.
+            _disposables.Add(_context.Game.PacketObserver.ObserveRulesetPackets(MapIcons.EstablishedHiveRulesetId, OnHiveRulesetPacket));
 
             SyncServerSubscription(force: false);
         }
@@ -553,6 +560,12 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         internal void OnSettingsChanged() => ReloadSettings();
         private void OnScreenChanged(ScreenChangedEventArgs _) => _nativeUiDirty = true;
         private void OnNativeUiPacket(ObservedPacketEventArgs _) => _nativeUiDirty = true;
+
+        private void OnHiveRulesetPacket(ObservedPacketEventArgs args)
+        {
+            if (MapIcons.TryReadEstablishedHiveState(args.Payload.Span, out int state))
+                Volatile.Write(ref _hiveEncounterState, state);
+        }
 
         private void ClearNativeLargeOverlayLatches()
         {
@@ -1086,6 +1099,8 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _lastIconRefreshMs = 0;
             _lastIconLifecycleMs = 0;
             _lastHarvestActivity = true;
+            Volatile.Write(ref _hiveEncounterState, -1);
+            _lastHiveEncounterState = -1;
             _lastLootRefreshMs = 0;
             _lastPathPlayerGx = float.NaN;
             _lastPathPlayerGy = float.NaN;
@@ -1340,6 +1355,22 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             // extract contours; native height lookups are filled in small time-budgeted slices below.
             PumpTerrainWork(currentArea, playerWz);
             perfMark = MapHackPerf.Span(MapHackPerfSpan.TerrainPump, perfMark);
+
+            // The Hive success state arrives before the next adaptive icon refresh. Pull that one refresh forward so
+            // completed Hive labels disappear promptly rather than waiting out a long backoff. Other icons and rules
+            // keep their existing cadence; terminal->terminal updates (3 -> 4) do not trigger another refresh.
+            int hiveState = Volatile.Read(ref _hiveEncounterState);
+            if (hiveState != _lastHiveEncounterState)
+            {
+                bool hideNow = !MapIcons.IsHiveSpawnerLabelAvailable(hiveState);
+                bool hideBefore = !MapIcons.IsHiveSpawnerLabelAvailable(_lastHiveEncounterState);
+                _lastHiveEncounterState = hiveState;
+                if (hideNow && !hideBefore)
+                {
+                    _lastIconRefreshMs = 0;
+                    _iconBackoffUntilMs = 0;
+                }
+            }
 
             bool needMobs = s.MobDisplay || s.MobPacks || ((s.TraceLines || s.TargetIcons) && s.IsTargetEnabled(MapTargetKind.Boss));
             bool needTargets = (s.TraceLines || s.TargetIcons) && s.TraceTargetMask != 0;
@@ -2601,18 +2632,22 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
             _lastMinimapIconCount = icons.Count;
             bool hasHarvestActivity = HasVisibleHarvestActivity(icons);
             uint seenEventKinds = 0;
+            bool hiveSpawnerLabelAccepted = false;
+            int hiveEncounterState = Volatile.Read(ref _hiveEncounterState);
             for (int i = 0; i < icons.Count; i++)
             {
                 MinimapIconInfo icon = icons[i];
                 if (!MapIcons.ShouldDraw(icon, includeHidden, _revealedIconIds)) continue;
                 if (!MapIcons.TryClassify(icon.IconId, out MapIconKind kind, out string label)) continue;
-                // The Hive Fortress label is additive only: it neither takes nor is suppressed by the single Breach
-                // event slot, so adding it cannot hide an existing Breach label or be hidden by one.
-                bool labelOnlyHiveFortress = MapIcons.IsLabelOnlyHiveFortressMarker(icon.IconId);
+                // The Hive spawner-cover label is additive only: it never takes or is suppressed by the generic
+                // single Breach slot, so existing Breach labels are unaffected. It has its own stricter gate: one
+                // representative only, and none after the native ruleset reports Hive success/failure.
+                bool labelOnlyHiveSpawner = MapIcons.IsLabelOnlyHiveSpawnerMarker(icon.IconId);
+                if (labelOnlyHiveSpawner && !MapIcons.ShouldAcceptHiveSpawnerLabel(hiveEncounterState, hiveSpawnerLabelAccepted)) continue;
                 // Hundreds of active Abyss cracks share one single-event objective. Only the first live one can be
                 // drawn; later duplicates must not each pay GetEntityExtra/GetEntity completion lookups. Harvest is
                 // intentionally excluded because its native name decides between Harvest / ordinary Exit / omitted.
-                if (!labelOnlyHiveFortress && MapIcons.IsStableSingleEventMarker(kind))
+                if (!labelOnlyHiveSpawner && MapIcons.IsStableSingleEventMarker(kind))
                 {
                     if ((mask & (1u << (int)kind)) == 0) continue;
                     if (MapIcons.HasTakenEventSlot(seenEventKinds, kind)) continue;
@@ -2654,7 +2689,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                 else if (kind == MapIconKind.Harvest && rawKind == MapIconKind.Exit) label = "古灵庄园";
                 if (IsFinishedIcon(icon, kind, hasHarvestActivity)) continue;
                 if ((mask & (1u << (int)kind)) == 0) continue;
-                if (!labelOnlyHiveFortress && !MapIcons.TryTakeEventSlot(ref seenEventKinds, kind)) continue;
+                if (!labelOnlyHiveSpawner && !MapIcons.TryTakeEventSlot(ref seenEventKinds, kind)) continue;
                 if (kind == MapIconKind.Strongbox)
                 {
                     string specific = ResolveDisplayName(icon.EntityId, label);
@@ -2668,7 +2703,11 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
                     gx = wx / MapHackPath.GridToWorld;
                     gy = wy / MapHackPath.GridToWorld;
                 }
+                int beforeAdd = found.Count;
                 MapIcons.AddDeduped(found, new MapIcon(kind, label, gx, gy, wx, wy, SampleHeight(gx, gy, playerWz), icon.EntityId));
+                // Claim the single label only if this icon really became a drawn entry. A rejected cell-overlap must
+                // not block a farther active cover from supplying the one representative label.
+                if (labelOnlyHiveSpawner && found.Count > beforeAdd) hiveSpawnerLabelAccepted = true;
             }
 
             if ((mask & (1u << (int)MapIconKind.Strongbox)) == 0)
@@ -3153,7 +3192,7 @@ internal sealed class MapHack : BaseSettingsPlugin<MapHackSettings>
         private static bool TryClassifyMinimapIcon(string iconId, out MapTargetKind kind, out string label)
         {
             // Label-only rows stay out of navigation targets and trace paths; the target layer keeps its old result.
-            if (MapIcons.IsLabelOnlyHiveFortressMarker(iconId))
+            if (MapIcons.IsLabelOnlyHiveSpawnerMarker(iconId))
             {
                 kind = default;
                 label = string.Empty;

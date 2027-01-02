@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text.Json;
 using FilthyCheater.Client;
 using FilthyCheater.Core;
@@ -23,11 +24,41 @@ Check(MapIcons.TryClassify("StrongboxHeist", out var k1, out _) && k1 == MapIcon
 Check(MapIcons.TryClassify("SumgglersCache", out var k2, out _) && k2 == MapIconKind.Smuggler, "GGG's typo still a smuggler cache");
 Check(MapIcons.TryClassify("ChayulaFortSpawnerActive", out var fortressKind, out var fortressLabel)
     && fortressKind == MapIconKind.Breach && fortressLabel == "裂隙巢穴堡垒",
-    "the active Hive Fortress core keeps its existing Breach style and is labelled 裂隙巢穴堡垒");
-Check(MapIcons.IsLabelOnlyHiveFortressMarker("ChayulaFortSpawnerActive")
+    "the destroyed Hive spawner-cover active row keeps the existing Breach style and is labelled 裂隙巢穴堡垒");
+Check(MapIcons.IsLabelOnlyHiveSpawnerMarker("ChayulaFortSpawnerActive")
     && new[] { "ChayulaFortSpawnerInactive", "ChayulaTree", "ChayulaLocker", "ChayulaBeanstalk", "ChayulaHiveBlockage", "ChayulaFortSpawnerActiveExtra" }
-        .All(id => !MapIcons.IsLabelOnlyHiveFortressMarker(id) && !MapIcons.TryClassify(id, out _, out _)),
-    "only the active fortress row is label-only; inactive, hub, decorative and near-miss Chayula rows are not relabelled");
+        .All(id => !MapIcons.IsLabelOnlyHiveSpawnerMarker(id) && !MapIcons.TryClassify(id, out _, out _)),
+    "only the active spawner-cover row is label-only; inactive, hub, decorative and near-miss Chayula rows are unchanged");
+static byte[] HiveStatePayload(uint state, bool subOpcode, bool framed, bool opcode = false)
+{
+    byte[] value = new byte[13];
+    BinaryPrimitives.WriteUInt32LittleEndian(value, state);
+    BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(4), 356);
+    BinaryPrimitives.WriteInt32LittleEndian(value.AsSpan(8), 908);
+    var body = new List<byte>();
+    if (opcode) { body.Add(0xC9); body.Add(0x02); }
+    if (framed) { body.Add(0xA5); body.Add(0x0E); body.Add(0x00); }
+    if (subOpcode) body.Add(0x00);
+    body.AddRange(value);
+    return body.ToArray();
+}
+Check(Enumerable.Range(0, 6).All(s => new[] { HiveStatePayload((uint)s, false, false), HiveStatePayload((uint)s, true, false), HiveStatePayload((uint)s, false, true), HiveStatePayload((uint)s, false, true, true) }
+        .All(p => MapIcons.TryReadEstablishedHiveState(p, out int parsed) && parsed == s)),
+    "ruleset #165 state decodes for all six native values in value/sub-opcode/framed observer payload forms");
+Check(!MapIcons.TryReadEstablishedHiveState(new byte[] { 1, 7, 7 }, out _)
+    && !MapIcons.TryReadEstablishedHiveState(new byte[] { 3, 1 }, out _)
+    && !MapIcons.TryReadEstablishedHiveState(HiveStatePayload(1, false, true).Select((b, i) => i == 0 ? (byte)0xA4 : b).ToArray(), out _)
+    && !MapIcons.TryReadEstablishedHiveState(HiveStatePayload(6, false, false), out _)
+    && !MapIcons.TryReadEstablishedHiveState(HiveStatePayload(1, false, false).Select((b, i) => i == 12 ? (byte)2 : b).ToArray(), out _),
+    "wave/overlay packets, another ruleset id, impossible state and invalid fortress flag are ignored");
+Check(Enumerable.Range(-1, 3).All(MapIcons.IsHiveSpawnerLabelAvailable)
+    && Enumerable.Range(2, 4).All(s => !MapIcons.IsHiveSpawnerLabelAvailable(s)),
+    "the spawner-cover label is allowed while unknown/idle/active but hidden for Hive success(2..4) and failure(5)");
+int liveAccepted = 0, liveLabels = 0, terminalLabels = 0;
+for (int i = 0; i < 7; i++) if (MapIcons.ShouldAcceptHiveSpawnerLabel(1, liveAccepted != 0)) { liveLabels++; liveAccepted = 1; }
+for (int s = 2; s <= 5; s++) if (MapIcons.ShouldAcceptHiveSpawnerLabel(s, false)) terminalLabels++;
+Check(liveLabels == 1 && terminalLabels == 0 && !MapIcons.ShouldAcceptHiveSpawnerLabel(1, true),
+    "seven live native covers produce exactly one label; already accepted and every success/failure state produce none");
 Check(MapIcons.TryClassify("HarvestPortal", out var harvestPortalKind, out var harvestPortalLabel)
     && harvestPortalKind == MapIconKind.Harvest && harvestPortalLabel == "古灵庄园"
     && MapIcons.TryClassify("HarvestOshabiBoss", out var harvestBossKind, out var harvestBossLabel)
